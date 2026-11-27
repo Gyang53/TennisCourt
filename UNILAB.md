@@ -3,6 +3,9 @@
 Status as of this session. The catch policy itself is unaffected — see the main
 README; this file records what was tried for GPU training.
 
+> New here? Read `docs/unilab-motrixsim-guide.md` first — a Chinese, 8-chapter
+> beginner guide to MotrixSim and the UniLab integration.
+
 ## What is installed
 
 * `~/data/dev/UniLab` — upstream clone (unilabsim/UniLab, `v`-agnostic main).
