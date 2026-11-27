@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import math
 import pathlib
+import sys
 import time
 
 import numpy as np
@@ -34,15 +35,27 @@ from hydra import compose, initialize_config_dir
 import mujoco
 import mujoco.viewer
 
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from unilab.base import registry as _registry
 from unilab.base.env_factory import make_registry_env
 from unilab.rl.algos.sac.learner import SACActor
 from unilab.scripts.play_interactive import _load_viewer_model
 from unilab.scripts.train_offpolicy import build_offpolicy_env_cfg_override
-from unilab.tasks.catch.mecanum import manager_terms as mt
-from unilab.tasks.catch.mecanum.return_controller import ReturnController, yaw_from_quat
 from unilab.visualization.playback_state import PhysicsStateApplier
 
+# UniLab's own task registrations must run before the vendored package, which
+# registers the same env names idempotently (skips what already exists).
+_registry.ensure_registries()
+import catch_tasks  # noqa: E402  (repo-local task code: reward/obs/terminations)
+from catch_tasks import manager_terms as mt  # noqa: E402
+from catch_tasks.return_controller import ReturnController, yaw_from_quat  # noqa: E402
+
 CONF = "/home/yangg/data/dev/UniLab/src/unilab/conf/sac"
+LOCAL_CONF = (_ROOT / "unilab_conf" / "sac").as_uri()
+LOCAL_SCENE = _ROOT / "assets" / "tennis_catch_wheel" / "scene_wheel.xml"
 HOME = np.array([-11.885, 0.0])
 
 
@@ -50,7 +63,12 @@ def build_env(task: str, env_name: str, seed: int):
     with initialize_config_dir(config_dir=CONF, version_base=None):
         cfg = compose(
             config_name="config",
-            overrides=[f"task={task}", "algo.num_envs=1"],
+            overrides=[
+                f"hydra.searchpath=[{LOCAL_CONF}]",
+                f"task={task}",
+                "algo.num_envs=1",
+                f"env.scene.model_file={LOCAL_SCENE}",
+            ],
         )
     override = dict(build_offpolicy_env_cfg_override("sac", cfg) or {})
     override["seed"] = seed
@@ -133,7 +151,7 @@ def main() -> None:
     ap.add_argument("--catch-ckpt", required=True, type=pathlib.Path)
     ap.add_argument("--return-ckpt", type=pathlib.Path, default=None,
                     help="return actor checkpoint (unused: the controller drives the return)")
-    ap.add_argument("--task", default="mecanum_catch_return_show/mjwarp")
+    ap.add_argument("--task", default="tc_show/mjwarp")
     ap.add_argument("--env-name", default="MecanumCatchReturn")
     ap.add_argument("--speed", type=float, nargs=2, default=(12.0, 16.0))
     ap.add_argument("--radius", type=float, default=0.5)

@@ -1,0 +1,73 @@
+# @package _global_
+# Mecanum catch on the full 36-roller wheel model (the sim2sim reference).
+env:
+  scene:
+    model_file: assets/tennis_catch_wheel/scene_wheel.xml
+    entities:
+      robot:
+        root_body_name: base
+        body_names: [base]
+        joint_names: [FL_wheel_joint, FR_wheel_joint, RL_wheel_joint, RR_wheel_joint]
+        actuator_names: [FL_drive, FR_drive, RL_drive, RR_drive]
+      ball:
+        root_body_name: ball
+        body_names: [ball]
+  sim_dt: 0.0005
+  ctrl_dt: 0.02
+  max_episode_seconds: 8.0
+  scale_rewards_by_dt: false
+  # the 36 rollers per world need contact headroom (the planar task does not)
+  mjwarp_nconmax: 256
+  mjwarp_njmax: 1024
+  observations:
+    policy:
+      terms:
+        base_state:
+          func: catch_tasks.manager_terms.base_state
+        ball_path:
+          func: catch_tasks.manager_terms.BallPathObservation
+  actions:
+    wheel_drive:
+      _target_: catch_tasks.manager_terms.WheelDriveActionCfg
+      entity_name: robot
+      joint_names: [FL_wheel_joint, FR_wheel_joint, RL_wheel_joint, RR_wheel_joint]
+      accel: [5.0, 5.0]
+      yaw_accel: 3.0
+  events:
+    reset_catch:
+      func: catch_tasks.manager_terms.reset_return_only
+      mode: reset
+      params:
+        radius: 4.5
+  terminations:
+    returned:
+      func: catch_tasks.manager_terms.return_complete
+      params:
+        hold_steps: 10
+    time_out:
+      func: unilab.envs.mdp.time_out
+      time_out: true
+  policy_observation_group: policy
+reward:
+  catch:
+    func: catch_tasks.manager_terms.CatchReward
+    weight: 1.0
+    params:
+      yaw_home: 1.5707963267948966
+      # smooth motion: go to the predicted catch point, hold, tiny correction
+      # catch -> return home by command, then hold
+      return_scale: 1.0
+      return_hold_scale: 0.02
+      return_tol: 0.2
+      return_heading_deg: 20.0
+      return_done_bonus: 5.0
+      return_hold_steps: 10
+      catch_phase_seconds: 4.0
+      crossing_bonus: 1.0
+      catch_reward: 2.0
+      out_penalty: 1.0
+      action_rate_scale: 0.01
+      yaw_rate_scale: 0.002
+      yaw_limit: 0.349
+      yaw_penalty: 0.004
+      facing_scale: 0.0003

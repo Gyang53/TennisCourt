@@ -21,6 +21,36 @@ MJCF scenes for MotrixSim, generated from the reference mecanum URDF
 Scripts in `train/`, `eval/`, `view/` and `tests/` put the repo root on `sys.path`
 themselves, so they run from the repo root, e.g. `python view/demo_live.py`.
 
+## UniLab catch task (vendored)
+
+The catch task was developed inside UniLab; the parts that define this robot are
+vendored here so the repo is self-contained:
+
+| Path | Contents |
+|---|---|
+| `catch_tasks/` | observation, reward, terminations, serve sampler, wheel action, `ReturnController` |
+| `unilab_conf/sac/task/tc_*` | task configs: `tc_catch_wheel`, `tc_catch_wheel_fast`, `tc_catch_return`, `tc_catch_return_fast`, `tc_show`, `tc_return_only` |
+| `assets/tennis_catch_wheel/scene_wheel.xml` | 36-roller scene (meshes reused from `meshes/`) |
+
+Hydra resolves the local task configs through a search path, so nothing is written
+into the UniLab checkout. The two-stage viewer does this itself:
+
+```bash
+python view/view_unilab_twostage.py --catch-ckpt <run>/model_56000.pt
+```
+
+Training with the same configs and code:
+
+```bash
+python -m unilab.scripts.train_sac task=tc_catch_wheel/mjwarp \
+  "hydra.searchpath=[file://$PWD/unilab_conf/sac]" \
+  algo.num_envs=512 algo.max_iterations=6000
+```
+
+The `tc_` prefix keeps the local names from colliding with UniLab's own
+`mecanum_catch_*` configs (the primary config dir wins in a Hydra search path);
+the environment names stay `MecanumCatchWheel` etc.
+
 ## Scenes
 
 | File | Contents |

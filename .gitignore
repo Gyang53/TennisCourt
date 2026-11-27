@@ -12,3 +12,6 @@ render_court.py
 test_sim.py
 test_motion.py
 .venv/
+
+# mjwarp materializes the scene spec next to the source XML
+assets/*/tmp*.xml

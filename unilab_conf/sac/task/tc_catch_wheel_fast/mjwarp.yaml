@@ -1,0 +1,21 @@
+# @package _global_
+# 16-20 m/s, first-bounce radius 4.9 m, original 3-command interface.
+defaults:
+  - /task/tc_catch_wheel_fast/base
+  - _self_
+
+training:
+  task_name: MecanumCatchWheelFast
+  sim_backend: mjwarp
+  play_render_mode: record
+algo:
+  num_envs: 512
+  learning_starts: 10
+  max_iterations: 40000
+  save_interval: 2000
+  updates_per_step: 8
+  gamma: 0.99
+  replay_buffer_n: 1024
+  algo_params:
+    alpha_init: 0.001
+    target_entropy_ratio: 0.0
