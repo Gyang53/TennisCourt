@@ -6,7 +6,7 @@ demos never covered.  DAgger fixes that by rolling out the *student* and asking
 the teacher for the action at every visited state, aggregating the dataset over
 iterations.
 
-    .venv/bin/python dagger_train.py --iters 5 --rounds 8 --envs 32
+    .venv/bin/python train/dagger_train.py --iters 5 --rounds 8 --envs 32
 """
 from __future__ import annotations
 
@@ -16,6 +16,14 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from catch_env import CatchEnv, sample_serve
 from train_catch import VMAX, ActorCritic

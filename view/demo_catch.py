@@ -4,7 +4,7 @@
 2. records trajectories and writes a top-down SVG (court, ball path, robot path)
 3. renders a few frames around the catch of the showcased episodes
 
-    .venv/bin/python demo_catch.py --episodes 64 --radius 1.5 --speed 12 16
+    .venv/bin/python view/demo_catch.py --episodes 64 --radius 1.5 --speed 12 16
 """
 from __future__ import annotations
 
@@ -13,6 +13,14 @@ import time
 
 import numpy as np
 import torch
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from catch_env import CatchEnv, OBS_MODE_FOR_DIM
 from eval_catch import load_policy, obs_mode_of

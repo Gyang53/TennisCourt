@@ -6,7 +6,7 @@ the shipped BC policy are validated against, so the number it prints is
 cross-engine, not a replay of the training loop.
 
     source ~/data/MotrixLab/.venv/bin/activate
-    python eval_cross_engine.py --ckpt runs/.../checkpoints/best_agent.pt
+    python eval/eval_cross_engine.py --ckpt runs/.../checkpoints/best_agent.pt
 
 The policy forward mirrors ``motrix_rl_skrl.torch.train.ppo``: MLP(ELU) ->
 ``mean_layer``, with SKRL's running standard scaler on the observations.
@@ -22,7 +22,14 @@ import numpy as np
 import torch
 from torch import nn
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
+
 from ball_physics import VMAX_FORE, VMAX_LAT, WMAX
 from catch_env import CatchEnv
 

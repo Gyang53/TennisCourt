@@ -10,10 +10,10 @@ The env runs on MotrixSim (CPU) and the policy on CUDA when available.  Each ser
 prints its outcome plus the mean commanded yaw rate, which is what to watch when a
 policy rotates more than the interception needs.
 
-    python view_catch.py --fastsac \
+    python view/view_catch.py --fastsac \
         --ckpt <run>/checkpoints/model_0005750.pt --run-config <run>/task_config.yaml
-    python view_catch.py --fastsac ... --clamp-yaw      # zero the yaw command
-    python view_catch.py --ckpt policies/catch_ppo.pt --ours --tier 3
+    python view/view_catch.py --fastsac ... --clamp-yaw      # zero the yaw command
+    python view/view_catch.py --ckpt policies/catch_ppo.pt --ours --tier 3
 """
 
 from __future__ import annotations
@@ -26,6 +26,14 @@ import numpy as np
 import torch
 
 import motrixsim.render as mr
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
+
 from eval_fastsac import load_fastsac
 from eval_three_tiers import TIERS, load_policy
 from motrix_env_core import registry

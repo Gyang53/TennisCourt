@@ -3,9 +3,9 @@
 PPO from scratch did not find this task (the catch window is ~0.2 m and it only
 pays out once per episode).  A scripted teacher - PD tracking of the
 forward-simulated catch point - catches 78% of the easy serves, so the policy is
-distilled from it and can then be fine-tuned with train_catch.py --init.
+distilled from it and can then be fine-tuned with train/train_catch.py --init.
 
-    .venv/bin/python bc_train.py --episodes 400
+    .venv/bin/python train/bc_train.py --episodes 400
 """
 from __future__ import annotations
 
@@ -15,6 +15,14 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from catch_env import CatchEnv
 from teacher_oracle import record

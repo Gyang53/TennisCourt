@@ -4,8 +4,8 @@ The three-tier evaluation is the reporting protocol; this is the fast companion
 used to pick a checkpoint out of a run (one tier instead of three, and a smaller
 batch).  Same observation and action scaling as ``eval_three_tiers.py``.
 
-    python eval_tier.py --ckpt <run>/checkpoints/agent_300.pt --tier 3
-    python eval_tier.py --ckpt policies/catch_ppo.pt --ours --tier 3
+    python eval/eval_tier.py --ckpt <run>/checkpoints/agent_300.pt --tier 3
+    python eval/eval_tier.py --ckpt policies/catch_ppo.pt --ours --tier 3
 """
 
 from __future__ import annotations
@@ -14,6 +14,14 @@ import argparse
 import pathlib
 
 import torch
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from eval_three_tiers import TIERS, load_policy
 from motrix_env_core import registry

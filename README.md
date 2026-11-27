@@ -3,6 +3,24 @@
 MJCF scenes for MotrixSim, generated from the reference mecanum URDF
 (`mecanum_tutorial`) plus a standard tennis court built procedurally.
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `catch_env.py`, `catch_env_gpu.py`, `ball_physics.py`, `motion.py` | shared environment / physics / drive library |
+| `teacher_oracle.py`, `gen_mjcf.py`, `gen_net.py` | scripted teacher and MJCF / mesh generators |
+| `ros2_bridge.py` | ROS2 interface (root: run it from here) |
+| `rally_court.xml`, `tennis_robot.xml` | scenes |
+| `policies/`, `meshes/` | checkpoints and meshes |
+| `train/` | training and checkpoint export / import |
+| `eval/` | evaluation, tier scoring, probes, calibration |
+| `view/` | live viewports and demos |
+| `tests/` | environment / drive sanity tests |
+| `docs/` | reports and notes (`HANDOVER.md`, `UNILAB.md`, `RESULTS_RAISED_CAGE.md`, …) |
+
+Scripts in `train/`, `eval/`, `view/` and `tests/` put the repo root on `sys.path`
+themselves, so they run from the repo root, e.g. `python view/demo_live.py`.
+
 ## Scenes
 
 | File | Contents |
@@ -117,7 +135,7 @@ measured body velocity.
 
 ## Catch policy (reinforcement learning)
 
-`train_catch.py` trains a PPO policy to bring the ball into the robot's cage,
+`train/train_catch.py` trains a PPO policy to bring the ball into the robot's cage,
 using **one batched MotrixSim scene** (`SceneData(model, batch=[N])`), so all
 environments step in parallel inside the Rust backend (~40 env-sim-seconds per
 wall second at 32-48 envs, measured).
@@ -125,7 +143,7 @@ wall second at 32-48 envs, measured).
 * action: vehicle-frame `(forward, left, yaw rate)`, normalised to `[-1, 1]` and
   mapped through the same wheel IK + torque servo as the ROS bridge
 * observation, three selectable modes (`CatchEnv(obs_mode=...)`; the checkpoint's
-  input size picks it automatically in `eval_catch.py`):
+  input size picks it automatically in `eval/eval_catch.py`):
   - `state` (12): robot offset/velocity/heading + current ball position/velocity
   - `traj` (55): robot state + **the ball's path since the serve**, resampled to 16
     points + elapsed time
@@ -138,11 +156,11 @@ wall second at 32-48 envs, measured).
   distribution (16-20 m/s, 0.45-0.8 m clearance)
 
 ```bash
-.venv/bin/python train_catch.py --envs 48 --iters 400     # writes policies/catch_ppo.pt
-.venv/bin/python eval_catch.py --episodes 48             # exact legal serves
+.venv/bin/python train/train_catch.py --envs 48 --iters 400     # writes policies/catch_ppo.pt
+.venv/bin/python eval/eval_catch.py --episodes 48             # exact legal serves
 ```
 
-`catch_env.py` holds the vectorised environment; `eval_catch.py` grades a policy
+`catch_env.py` holds the vectorised environment; `eval/eval_catch.py` grades a policy
 with the same exact serve planner the ROS bridge uses.
 
 ### Demo
@@ -151,28 +169,28 @@ Watch it live (opens the renderer, ~60 fps, serves back to back, prints each
 outcome):
 
 ```bash
-.venv/bin/python demo_live.py                      # 16-20 m/s, full serve box
-.venv/bin/python demo_live.py --speed 12 16 --radius 1.5
-.venv/bin/python demo_live.py --episodes 10        # stop after 10 serves
-.venv/bin/python demo_live.py --wide               # fixed camera instead of chase cam
+.venv/bin/python view/demo_live.py                      # 16-20 m/s, full serve box
+.venv/bin/python view/demo_live.py --speed 12 16 --radius 1.5
+.venv/bin/python view/demo_live.py --episodes 10        # stop after 10 serves
+.venv/bin/python view/demo_live.py --wide               # fixed camera instead of chase cam
 ```
 
 Headless statistics and a top-down path plot:
 
 ```bash
 # 32 serves at 16-20 m/s over the full legal box: prints the catch rate and
-# writes rl_catch_paths.png (top-down ball/robot paths, catch points)
-.venv/bin/python demo_catch.py --episodes 32
+# writes docs/rl_catch_paths.png (top-down ball/robot paths, catch points)
+.venv/bin/python view/demo_catch.py --episodes 32
 
 # other distributions / the earlier policy
-.venv/bin/python demo_catch.py --episodes 32 --speed 12 16 --radius 1.5 \
+.venv/bin/python view/demo_catch.py --episodes 32 --speed 12 16 --radius 1.5 \
     --clearance 0.6 1.0 --policy policies/catch_bc.pt
 
 # no rendering (fast)
-.venv/bin/python demo_catch.py --episodes 64 --render-seeds
+.venv/bin/python view/demo_catch.py --episodes 64 --render-seeds
 ```
 
-`demo_catch.py` only writes statistics and the plot unless `--render-seeds` is
+`view/demo_catch.py` only writes statistics and the plot unless `--render-seeds` is
 given (`-1` searches for a catching episode first). Both scripts pick the policy's
 observation mode from the checkpoint, so `catch_bc.pt` (12-dim) and
 `catch_bc_A3.pt` (61-dim) run with the same command.
@@ -197,8 +215,8 @@ pays out once per episode), so the policy is first distilled from a scripted
 teacher and then fine-tuned:
 
 ```bash
-.venv/bin/python bc_train.py --episodes 400        # policy -> policies/catch_bc.pt
-.venv/bin/python train_catch.py --init policies/catch_bc.pt --iters 220 --rollout 128
+.venv/bin/python train/bc_train.py --episodes 400        # policy -> policies/catch_bc.pt
+.venv/bin/python train/train_catch.py --init policies/catch_bc.pt --iters 220 --rollout 128
 ```
 
 The teacher is PD tracking of the catch point, forward-simulated with the same
@@ -355,14 +373,14 @@ cloned policy inherits that ceiling. The shipped policy is the 12-dim one; the
 
 The catch task also runs inside MotrixLab, where the physics is MotrixSim's CPU
 batch and the PPO learner runs on CUDA.  Policies are quoted on the three serve
-tiers of `eval_three_tiers.py`; the fastest one is the 20 m/s band
+tiers of `eval/eval_three_tiers.py`; the fastest one is the 20 m/s band
 (16-20 m/s, radius 4.9).
 
 | tool | purpose |
 | --- | --- |
-| `eval_three_tiers.py --ckpt ... [--ours] [--task ...] [--model xml] [--seed N]` | three-tier reporting protocol |
-| `eval_tier.py --ckpt ... --tier 3` | single-tier companion for checkpoint sweeps |
-| `view_catch.py --ckpt ... --tier 3` | live viewport: MotrixSim physics, policy on CUDA |
+| `eval/eval_three_tiers.py --ckpt ... [--ours] [--task ...] [--model xml] [--seed N]` | three-tier reporting protocol |
+| `eval/eval_tier.py --ckpt ... --tier 3` | single-tier companion for checkpoint sweeps |
+| `view/view_catch.py --ckpt ... --tier 3` | live viewport: MotrixSim physics, policy on CUDA |
 
 Measured on 256 worlds x 2 rounds, seed 0:
 
@@ -423,7 +441,7 @@ and 21.8% on tier 1, so quote one policy per band or train on a mixture.
 # train (the recipe lives in configs/task/tennis_catch_wide/motrix.fastsac.yaml)
 python -m mxlab train +task/tennis_catch_wide=motrix.fastsac
 # evaluate a checkpoint: mxlab play cannot load the fastsac provider
-python eval_fastsac.py --ckpt <run>/checkpoints/model_0005750.pt \
+python eval/eval_fastsac.py --ckpt <run>/checkpoints/model_0005750.pt \
   --run-config <run>/task_config.yaml --tier 3 --envs 256 --rounds 2
 ```
 

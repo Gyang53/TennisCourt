@@ -10,7 +10,7 @@ The teacher's observation is the 12-dim state the MotrixLab env emits, and the
 network is the shape SKRL builds (12 -> 128 -> 128 -> 3, ELU), so the weights drop
 straight into a checkpoint that ``mxlab train ... resume=<path>`` loads:
 
-    python bc_warmstart.py --template <run>/checkpoints/best_agent.pt \
+    python train/bc_warmstart.py --template <run>/checkpoints/best_agent.pt \
         --out <run>/checkpoints/warmstart.pt --serves 1536
     mxlab train task=tennis_catch/skrl.ppo sim=mujoco_warp num_envs=4096 \
         resume=<run>/checkpoints/warmstart.pt
@@ -24,6 +24,14 @@ import pathlib
 import numpy as np
 import torch
 import torch.nn as nn
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from ball_physics import sample_serve
 from bc_train import VMAX_NP, collect_batched

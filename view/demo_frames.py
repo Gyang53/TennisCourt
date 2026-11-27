@@ -2,9 +2,9 @@
 
 Runs one episode with the shipped policy in the reference environment and saves a
 frame every few control steps, using MotrixSim's offscreen render targets.  The
-live window version of the same loop is demo_live.py.
+live window version of the same loop is view/demo_live.py.
 
-    .venv/bin/python demo_frames.py --every 20 --out frames
+    .venv/bin/python view/demo_frames.py --every 20 --out frames
 """
 
 from __future__ import annotations
@@ -17,6 +17,14 @@ import numpy as np
 import torch
 
 import motrixsim.render as mr
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
+
 from catch_env import CatchEnv
 from eval_catch import load_policy, obs_mode_of
 from train_catch import VMAX

@@ -3,7 +3,7 @@
 Runs episodes with the *exact* serve planner used by the ROS bridge (legal
 serve, requested speed and net clearance) rather than the training sampler.
 
-    .venv/bin/python eval_catch.py --episodes 48
+    .venv/bin/python eval/eval_catch.py --episodes 48
 """
 
 from __future__ import annotations
@@ -12,6 +12,14 @@ import argparse
 
 import numpy as np
 import torch
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from ball_physics import plan_serve
 from catch_env import OBS_DIM, OBS_MODE_FOR_DIM, CatchEnv

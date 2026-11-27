@@ -4,10 +4,10 @@ Opens the MotrixSim renderer and plays episodes back to back at ~60 fps (the sim
 advances 20 ms per frame, the control step), so the ball's flight and the robot's
 motion are smooth.  Prints each episode's outcome and a running catch rate.
 
-    .venv/bin/python demo_live.py                       # 16-20 m/s, full serve box
-    .venv/bin/python demo_live.py --speed 12 16 --radius 1.5
-    .venv/bin/python demo_live.py --episodes 10         # stop after 10 serves
-    .venv/bin/python demo_live.py --policy policies/catch_bc.pt
+    .venv/bin/python view/demo_live.py                       # 16-20 m/s, full serve box
+    .venv/bin/python view/demo_live.py --speed 12 16 --radius 1.5
+    .venv/bin/python view/demo_live.py --episodes 10         # stop after 10 serves
+    .venv/bin/python view/demo_live.py --policy policies/catch_bc.pt
 """
 from __future__ import annotations
 
@@ -18,6 +18,14 @@ import numpy as np
 import torch
 
 import motrixsim.render as mr
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
+
 from catch_env import CatchEnv
 from eval_catch import load_policy, obs_mode_of
 from train_catch import VMAX, pick_device

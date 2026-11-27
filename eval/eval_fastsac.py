@@ -5,7 +5,7 @@
 checkpoint exactly as the trainer does and runs them through the same environment
 and tier definitions as ``eval_three_tiers.py``.
 
-    python eval_fastsac.py --ckpt <run>/checkpoints/model_0005750.pt \
+    python eval/eval_fastsac.py --ckpt <run>/checkpoints/model_0005750.pt \
         --run-config <run>/task_config.yaml --tier 3
 """
 
@@ -22,6 +22,14 @@ import yaml
 from motrix_env_core import registry
 from motrix_envs import register
 from motrix_envs.basic.tennis_catch.state_io import dof_layout
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
+
 from eval_three_tiers import TIERS
 
 from motrix_rl_builtin.fastsac.buffer import EmpiricalNormalization

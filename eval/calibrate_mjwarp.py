@@ -4,11 +4,19 @@ Bounce: a tennis ball dropped from 2.54 m must rebound 1.35 m (ITF standard, and
 what the MotrixSim model does).  Drag: the horizontal speed of a 15 m/s launch must
 decay to ~0.857 of it after 0.5 s (our measured DRAG_K = 0.0223 1/m).
 
-    PYTHONNOUSERSITE=1 <ms python> calibrate_mjwarp.py
+    PYTHONNOUSERSITE=1 <ms python> eval/calibrate_mjwarp.py
 """
 from __future__ import annotations
 
 import numpy as np
+
+# repo-root bootstrap: keep the shared modules importable from a subfolder
+import sys as _sys
+from pathlib import Path as _Path
+_ROOT = _Path(__file__).resolve().parents[1]
+for _p in (_ROOT, _ROOT / "train", _ROOT / "eval", _ROOT / "view"):
+    if str(_p) not in _sys.path:
+        _sys.path.insert(0, str(_p))
 
 from ball_physics import BALL_R
 from catch_env_gpu import CatchEnvGPU
