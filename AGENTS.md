@@ -137,6 +137,7 @@ Editor checks: nothing is configured. `ruff`/`pytest` exist only in the `ms` env
   .venv/bin/python eval/drive_probe.py --model assets/tennis_catch_wheel/scene_wheel.xml --engine mujoco
   ```
 - **Acceptance checklist for physics/assets** (from `docs/unilab-motrixsim-guide.md`): finite poses, correct actuator types, commanded wheel pattern produces the expected body displacement, 2.54 m drop rebounds ≈1.35 m, 15 m/s retains ≈0.857 speed, obs batch shapes `(n, dim)`, and the same checkpoint yields the same catch rate.
+- **mjwarp scores do not transfer to MotrixSim.** One checkpoint measures 58.7% in the UniLab mjwarp env and catches 1 of 10 episodes in `view/view_unilab_catch.py` (MotrixSim). The UniLab `motrix` backend cannot even reset the ball (`reset root-state layout` capability is missing), so there is no in-env cross-check. Decide policy quality in the engine that will demo/deploy it.
 - **Two drive envelopes coexist on purpose.** The reference stack (`catch_env.py`, `motion.py`, `ros2_bridge.py`, the shipped `catch_bc_big.pt`) stays at vmax 4.0/4.5, accel 3.5/2.5; only `tc_catch_wheel_fastv2` raises it. Measured: the raised envelope is worth ~+5 pts at r4.9 and nothing (slightly worse) at r1.5 — see `docs/RESULTS_FAST_ENVELOPE.md`.
 - **Same-policy servings vary a lot.** One checkpoint scored 23.9 % vs 35.1 % at 192 vs 512 random episodes. Compare checkpoints with `eval_unilab_sac.py --fixed-serves N`, never with loose episode counts.
 - **Catch rates are only comparable within one evaluator.** `eval_catch`, `eval_three_tiers`, `eval_fastsac`, and training-internal `catch_rate` use different serve samplers/scenes; `docs/HANDOVER.md` records the unresolved discrepancy. Quote the script name with any number.
@@ -148,6 +149,7 @@ Editor checks: nothing is configured. `ruff`/`pytest` exist only in the `ms` env
 - `train_catch.py`'s default `--out` is `policies/catch_ppo.pt` (overwrites a committed checkpoint) with `--hidden 128`, while shipped checkpoints are 256-wide. Always pass explicit `--out`/`--hidden`.
 - `README`'s `train_catch --init policies/catch_bc.pt` fails: the env builds 61-dim `ActorCritic`, the checkpoint is 12-dim. `--init` also overwrites `log_std`.
 - `eval_three_tiers`/`eval_tier --ours` require the `hidden` key → `KeyError` on `catch_bc.pt`; `eval_catch` is the tolerant one.
+- Never warm-start SAC across serve bands: fine-tuning the wide-window (r4.9) checkpoint on r1.5 dropped it from 58.7 % to 34.7 % within 1000 iterations (`docs/RESULTS_FAST_ENVELOPE.md`). Resume only on the same distribution, or train from scratch.
 - Naive PPO fine-tuning of the BC policy collapses it (0–2 %). Do not retune the hand-rolled PPO; use the SKRL/MotrixLab path documented in `docs/HANDOVER.md`.
 - `catch_tasks.manager_terms.reset_catch` is broken (`NameError: smooth`); use `reset_ball_serve` / `reset_catch_wheel` / `reset_return_only`.
 - `catch_env_gpu.CatchEnvGPU` is *not* interface-compatible with `CatchEnv`: `step` returns `(done, reward, info)`, obs is 12-dim, actions are world-frame. Only `eval/calibrate_mjwarp.py` uses it.

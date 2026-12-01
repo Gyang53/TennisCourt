@@ -62,3 +62,46 @@ python -m unilab.scripts.train_sac task=tc_catch_wheel_fastv2/mjwarp \
 python eval/eval_unilab_sac.py --ckpt <ckpt> --task tc_catch_wheel_fastv2/mjwarp \
   --episodes 1024 --envs 256 --fixed-serves 1024
 ```
+
+## 追加：r1.5 档的续训实验（2026-12-01）
+
+在 r1.5（16–20 m/s，首落点半径 1.5 m，部署档）上做的两次尝试：
+
+| 实验 | 接球率（同一 1024 固定发球池） |
+| --- | --- |
+| model_58000（宽窗口策略直接打窄窗口） | **58.7%** |
+| +1000 迭代续训（59000） | 53.3% |
+| +2000 迭代（60000） | 34.7% |
+| +4000 迭代（62000） | 40.5% |
+
+结论：**跨发球分布 warm start 是破坏性的**。宽窗口策略在窄窗口上已经比训练中的策略更准，SAC 续训在 1000 迭代内就把它拉低 20 个点。不要用 `algo.resume` 跨档位微调；要么同分布续训，要么从零训。
+
+另外两项测量：
+
+- 同一策略在 r1.5 下换成放宽包线（5.0/5.5、accel 8）：56.2%，yaw |wz| p95 1.50，倾角尖峰 5.9°；原包线 57.4%，p95 1.14，倾角 0.5°。**r1.5 不需要放宽包线**，放大只会让车身更晃。
+- 从零训 r1.5（512 envs，`tc_catch_wheel_narrow`）在 8000 迭代只有 20.5%，SAC 在这个任务上样本效率低；对照宽窗口从零训 80k 迭代才到 40%。
+
+## 关键发现：mjwarp 的成绩不进 MotrixSim（2026-12-01 下午）
+
+同一个 checkpoint（model_58000）、同一档服务（16–20 m/s，r1.5），两个引擎：
+
+| 引擎 | 接球率 | 说明 |
+| --- | --- | --- |
+| mjwarp（训练/评测） | 58.7%（1024 固定发球）/ 49.0%（512 池） | `eval_unilab_sac.py` |
+| MotrixSim（`view_unilab_catch.py` 演示） | 0/9、1/10 | 同一策略，带训练一致的 wheel slew 仍是 1/10 |
+
+UniLab 的 `motrix` 后端不让做对照：球是第二个 free joint，重置时报
+`Entity 'ball' capability 'reset root-state layout' is unavailable on backend 'motrix'`
+（`unibase/entity.py` 只发布配置的 base root）。也就是说 **mjwarp 环境里的分数无法在部署引擎上复现，也没法在同一个 env 里交叉验证**。
+
+结论：演示里"接不到球"不是包线问题，也不是单个 checkpoint 的问题，而是 mjwarp 训练线与 MotrixSim 演示引擎之间的 sim2sim 鸿沟。继续在 mjwarp 上训策略，对演示和部署都没有意义；要出能看的策略，必须在 MotrixSim 链上（`catch_env.py` 参考栈）训练与评测。
+
+### 本轮所有尝试汇总
+
+| 尝试 | 结果 |
+| --- | --- |
+| 放宽包线（5.0/5.5, accel 8） | mjwarp r4.9 +5 pt（35.0→39.9）；r1.5 无收益、倾角尖峰 5.9° |
+| 同档续训 16k（r4.9） | 36–42% 平台，未超基线 |
+| 跨档 warm start（r4.9→r1.5） | 58.7% → 34.7%（1000 迭代内） |
+| 从零训 r1.5（24k 预算，停在 18k） | 20.5% → 20.0% → 18.1%，学不动 |
+| MotrixSim 演示同一策略 | 1/10 |

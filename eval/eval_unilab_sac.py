@@ -50,6 +50,13 @@ class SACActor(torch.nn.Module):
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.fc_mu(self.net(obs))) * self.action_scale + self.action_bias
 
+    def sample(self, obs: torch.Tensor) -> torch.Tensor:
+        """Stochastic SAC action: tanh(mu + std * eps), as the collector samples."""
+        h = self.net(obs)
+        std = self.fc_logstd(h).exp()
+        return torch.tanh(self.fc_mu(h) + std * torch.randn_like(std)) * (
+            self.action_scale) + self.action_bias
+
 
 def compose_cfg(task: str):
     from hydra import compose, initialize_config_dir
@@ -139,6 +146,10 @@ def main() -> None:
     ap.add_argument("--fixed-serves", type=int, default=0,
                     help="evaluate on one seeded serve pool of this size (paired across checkpoints)")
     ap.add_argument("--pool-seed", type=int, default=1234, help="seed of the fixed serve pool")
+    ap.add_argument("--backend", default=None,
+                    help="override training.sim_backend (e.g. motrix to check sim2sim transfer)")
+    ap.add_argument("--stats", action="store_true",
+                    help="report chassis yaw-rate / tilt statistics over the rollout")
     args = ap.parse_args()
 
     cfg = compose_cfg(args.task)
@@ -159,6 +170,8 @@ def main() -> None:
         act_cfg.decel = list(args.decel)
     if args.yaw_accel is not None:
         act_cfg.yaw_accel = float(args.yaw_accel)
+    if args.backend is not None:
+        cfg.training.sim_backend = args.backend
 
     # The task config points its terms at the repo-vendored ``catch_tasks`` module;
     # the env registry stays UniLab's (its own copy owns the env names), exactly
@@ -181,6 +194,7 @@ def main() -> None:
     actor.eval()
 
     torch.manual_seed(args.seed)
+    stats = {"wz": [], "wz_cmd": [], "tilt": []} if args.stats else None
     counts: dict[str, int] = {}
     ep_steps = 0
     limit = args.max_steps or args.episodes * 400
@@ -190,11 +204,24 @@ def main() -> None:
         while (fixed is not None or sum(counts.values()) < args.episodes) and ep_steps < limit:
             obs = state.obs["obs"].detach().float().cpu()
             with torch.no_grad():
-                action = actor(obs)
+                action = actor.sample(obs) if args.stochastic else actor(obs)
             state = env.step(action.to(state.reward.device))
+            ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
+            if stats is not None:
+                from catch_tasks.manager_terms import _robot, _robot_ang_vel
+                keep = ~torch.as_tensor(ended, device=state.reward.device)
+                if keep.any():
+                    _, quat, _ = _robot(env)
+                    wz = _robot_ang_vel(env)[:, 2]
+                    qx, qy = quat[:, 1], quat[:, 2]   # UniLab torch quats are (w, x, y, z)
+                    tilt = torch.rad2deg(torch.acos(
+                        torch.clamp(1.0 - 2.0 * (qx * qx + qy * qy), -1.0, 1.0)))
+                    cmd = action[:, 2].detach().abs() * float(act_cfg.get("vmax", [4.0, 4.5, 3.0])[2])
+                    stats["wz"].append(wz[keep].abs().detach().cpu())
+                    stats["wz_cmd"].append(cmd[keep.cpu()].detach().cpu())
+                    stats["tilt"].append(tilt[keep].detach().cpu())
             if fixed is not None:
                 outcome, serve_of_env = fixed
-                ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
                 caught = env.termination_manager.get_term("caught").detach().cpu().numpy().astype(bool)
                 rows = np.flatnonzero(ended)
                 outcome[serve_of_env[rows]] = caught[rows]
@@ -224,6 +251,15 @@ def main() -> None:
     for name in sorted(counts):
         print(f"  {name:12s} {counts[name]:6d}  {100.0 * counts[name] / max(total, 1):5.1f}%")
     print(f"CATCH RATE  {caught}/{total} = {100.0 * caught / max(total, 1):.1f}%")
+    if stats is not None and stats["wz"]:
+        wz = torch.cat(stats["wz"]).numpy()
+        cmd = torch.cat(stats["wz_cmd"]).numpy()
+        tilt = torch.cat(stats["tilt"]).numpy()
+        print(f"YAW |wz|    mean {wz.mean():.2f}  p95 {np.percentile(wz, 95):.2f}  "
+              f"max {wz.max():.2f} rad/s   |cmd| mean {cmd.mean():.2f}")
+        print(f"YAW >1.5    {100.0 * np.mean(wz > 1.5):.1f}% of steps   "
+              f">2.5 {100.0 * np.mean(wz > 2.5):.1f}%")
+        print(f"TILT        mean {tilt.mean():.1f}  max {tilt.max():.1f} deg")
     if paired is not None:
         scored = paired[:args.fixed_serves]
         done = scored >= 0

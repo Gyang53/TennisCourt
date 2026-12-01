@@ -109,6 +109,13 @@ def main() -> None:
     ap.add_argument("--debug", action="store_true", help="print per-step state and action diagnostics")
     ap.add_argument("--actions", choices=("four_wheel", "velocity"), default="four_wheel",
                     help="four_wheel: 4 wheel targets; velocity: forward/left/yaw + wheel IK")
+    ap.add_argument("--vmax", type=float, nargs=3, default=(4.0, 4.5, 3.0),
+                    help="velocity-mode limits: forward, left, yaw rate")
+    ap.add_argument("--accel", type=float, nargs=2, default=(3.5, 2.5))
+    ap.add_argument("--decel", type=float, nargs=2, default=(5.0, 5.0))
+    ap.add_argument("--yaw-accel", type=float, default=3.0)
+    ap.add_argument("--wheel-slew", type=float, default=10.0,
+                    help="velocity mode: wheel target change per control step (rad/s), matches training")
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -191,6 +198,8 @@ def main() -> None:
         steps = 0
         result = 0
         max_tilt = 0.0
+        yaw_sum = yaw_max = 0.0
+        yaw_steps = 0
         while args.episodes == 0 or played < args.episodes:
             t0 = time.perf_counter()
             with torch.no_grad():
@@ -206,18 +215,19 @@ def main() -> None:
                     wheel_ref = wheel_ref + np.clip(target - wheel_ref, -args.slew, args.slew)
             else:
                 # original interface: forward/left (m/s) + yaw rate, ramped from standstill
-                v_target = np.clip(action[:2], -1.0, 1.0) * np.array([4.0, 4.5])
-                rate = np.where(np.abs(v_target) > np.abs(v_cmd), [3.5, 2.5], [5.0, 5.0]) * 0.02
+                v_target = np.clip(action[:2], -1.0, 1.0) * np.array(args.vmax[:2])
+                rate = np.where(np.abs(v_target) > np.abs(v_cmd), args.accel, args.decel) * 0.02
                 v_cmd = v_cmd + np.clip(v_target - v_cmd, -rate, rate)
                 fwd, left = v_cmd[0] * 0.94, v_cmd[1] * 0.93
-                wz = np.clip(action[2], -1.0, 1.0) * 3.0 * 0.95
+                wz = np.clip(action[2], -1.0, 1.0) * args.vmax[2] * 0.95
                 vx_b, vy_b = left, -fwd
                 c = -vx_b / G_FORE
                 l = vy_b / G_LAT
-                rate_yaw = 3.0 * 0.02
+                rate_yaw = args.yaw_accel * 0.02
                 wz_cmd = wz_cmd + np.clip(wz - wz_cmd, -rate_yaw, rate_yaw)
                 y = wz_cmd / G_YAW
-                wheel_ref = np.array([c + l + y, c - l - y, c - l + y, c + l - y])
+                target = np.array([c + l + y, c - l - y, c - l + y, c + l - y])
+                wheel_ref = wheel_ref + np.clip(target - wheel_ref, -args.wheel_slew, args.wheel_slew)
             data.actuator_ctrls = wheel_ref.astype(np.float32)[None, :]
             for _ in range(40):
                 motrixsim.step(model, data)
@@ -234,6 +244,10 @@ def main() -> None:
             ball = poses[0, ball_i]
             qx, qy, qz, qw = base[3:7]
             up_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+            wz_meas = abs(float(model.get_link_velocities(data)[0, base_i, 5]))
+            yaw_sum += wz_meas
+            yaw_max = max(yaw_max, wz_meas)
+            yaw_steps += 1
             max_tilt = max(max_tilt, math.degrees(math.acos(max(-1.0, min(1.0, up_z)))))
             rel = quat_rotate_inverse(base[3:7], ball[:3] - base[:3])
             if args.debug and steps % 5 == 0:
@@ -256,7 +270,10 @@ def main() -> None:
                 caught += result
                 print(f"serve {played}: {'CAUGHT' if result else 'missed'} "
                       f"{caught}/{played} = {100 * caught / played:.0f}%  ({steps} steps, "
-                      f"max tilt {max_tilt:.1f} deg)", flush=True)
+                      f"max tilt {max_tilt:.1f} deg, yaw |wz| mean "
+                      f"{yaw_sum / max(yaw_steps, 1):.2f} max {yaw_max:.2f} rad/s)", flush=True)
+                yaw_sum = yaw_max = 0.0
+                yaw_steps = 0
                 reset()
                 obs = torch.from_numpy(observation()).unsqueeze(0)
                 steps = 0

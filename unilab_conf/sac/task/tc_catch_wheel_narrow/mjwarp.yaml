@@ -1,0 +1,24 @@
+# @package _global_
+# From-scratch SAC on the narrow fast tier (16-20 m/s, radius 1.5).
+# Warm-starting a wide-window (r4.9) checkpoint on this band was measured to be
+# destructive: 58.7% -> 34.7% after 1000 iterations, 40.5% at 2000. Train fresh
+# instead and keep every 1000-iteration checkpoint for evaluation selection.
+defaults:
+  - /task/tc_catch_wheel_narrow/base
+  - _self_
+
+training:
+  task_name: MecanumCatchWheelFast
+  sim_backend: mjwarp
+  play_render_mode: record
+algo:
+  num_envs: 512
+  learning_starts: 100
+  max_iterations: 24000
+  save_interval: 1000
+  updates_per_step: 8
+  gamma: 0.99
+  replay_buffer_n: 1024
+  algo_params:
+    alpha_init: 0.001
+    target_entropy_ratio: 0.0
