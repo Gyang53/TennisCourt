@@ -75,6 +75,8 @@ No build, no install, no lockfile. Scripts bootstrap `sys.path` with the repo ro
 python -m unilab.scripts.train_sac task=tc_catch_wheel/mjwarp \
   "hydra.searchpath=[file://$PWD/unilab_conf/sac]" algo.num_envs=512
 python view/view_unilab_twostage.py --catch-ckpt <run>/model_56000.pt
+python eval/eval_unilab_sac.py --ckpt <run>/model_66000.pt \
+  --task tc_catch_wheel_fastv2/mjwarp --fixed-serves 1024
 
 # ROS2 twin
 .venv/bin/python ros2_bridge.py [--headless]   # then: ros2 topic pub -r 20 /mecanum/cmd_vel ...
@@ -106,6 +108,8 @@ Editor checks: nothing is configured. `ruff`/`pytest` exist only in the `ms` env
 - `catch_tasks/manager_terms.py` — all UniLab terms; `catch_tasks/return_controller.py` — model-based return.
 - `train/train_catch.py` — `ActorCritic`, `VMAX`, `pick_device`, `apply_phase`, PPO loop, curriculum; every other trainer/evaluator imports from it.
 - `eval/eval_three_tiers.py` — `TIERS = [(12–16 m/s, r0.5), (12–16, r1.5), (16–20, r4.9)]`; the reported protocol.
+- `eval/eval_unilab_sac.py` — UniLab SAC checkpoint eval in the training env. `--fixed-serves N` makes every checkpoint face the same seeded serve pool (paired A/B); use it, the stock sampler's serving noise is ±5 pts.
+- `unilab_conf/sac/task/tc_catch_wheel_fastv2/` — fast tier on the raised drive envelope (vmax 5.0/5.5/3.6, accel 8.0, decel 6.0, yaw_accel 4.5). Numbers in `docs/RESULTS_FAST_ENVELOPE.md`.
 - `assets/tennis_catch_wheel/scene_wheel.xml` — the GPU-stack scene; `meshdir="../../"` so it must stay in its subfolder.
 - `docs/HANDOVER.md` — operational state, known pitfalls, next steps. `docs/unilab-motrixsim-guide.md` — onboarding/tutorial.
 
@@ -133,6 +137,8 @@ Editor checks: nothing is configured. `ruff`/`pytest` exist only in the `ms` env
   .venv/bin/python eval/drive_probe.py --model assets/tennis_catch_wheel/scene_wheel.xml --engine mujoco
   ```
 - **Acceptance checklist for physics/assets** (from `docs/unilab-motrixsim-guide.md`): finite poses, correct actuator types, commanded wheel pattern produces the expected body displacement, 2.54 m drop rebounds ≈1.35 m, 15 m/s retains ≈0.857 speed, obs batch shapes `(n, dim)`, and the same checkpoint yields the same catch rate.
+- **Two drive envelopes coexist on purpose.** The reference stack (`catch_env.py`, `motion.py`, `ros2_bridge.py`, the shipped `catch_bc_big.pt`) stays at vmax 4.0/4.5, accel 3.5/2.5; only `tc_catch_wheel_fastv2` raises it. Measured: the raised envelope is worth ~+5 pts at r4.9 and nothing (slightly worse) at r1.5 — see `docs/RESULTS_FAST_ENVELOPE.md`.
+- **Same-policy servings vary a lot.** One checkpoint scored 23.9 % vs 35.1 % at 192 vs 512 random episodes. Compare checkpoints with `eval_unilab_sac.py --fixed-serves N`, never with loose episode counts.
 - **Catch rates are only comparable within one evaluator.** `eval_catch`, `eval_three_tiers`, `eval_fastsac`, and training-internal `catch_rate` use different serve samplers/scenes; `docs/HANDOVER.md` records the unresolved discrepancy. Quote the script name with any number.
 - Changing `gen_mjcf.py`/`gen_net.py` must regenerate byte-identical output unless the change is intentional; verify with `git diff`.
 
