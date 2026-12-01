@@ -120,3 +120,12 @@ $PY eval/eval_unilab_sac.py --ckpt policies/bc_teacher.pt --task tc_catch_wheel_
 ```
 
 注意：策略训练时用的驱动包线是 v2（横向 5.5/8），评测必须带同样的 `--vmax/--accel/--decel` 覆盖，否则动作语义不一致。
+
+策略实况（MuJoCo，1 env，50 Hz，固定发球池循环，v2 包线内置）：
+
+```bash
+DISPLAY=:0 $PY train/bc_teacher.py --view --policy-in policies/bc_teacher.pt
+# --view-episodes N 可限定局数；--view-serves 控制发球池大小
+```
+
+每局输出：`outcome / caught / 累计接球 / 机器人与球最近距离`。验证：8 个固定发球全部接住（8/8，球距 0.08–0.20 m）。

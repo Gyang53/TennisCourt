@@ -19,6 +19,8 @@ Modes
              model-based teacher, aggregate and retrain.
 ``all``      collect -> train (one cold number per stage is reported by the
              caller's eval runs).
+``--view``   Load a saved policy and drive one mujoco env in a passive viewer at
+             the env control rate over a fixed seeded serve pool.
 
 Every rollout uses a fresh env per batch, ``count == envs`` (exactly one scored
 episode per row), a fixed ``cfg.seed`` and a varied serve-pool seed per batch.
@@ -26,6 +28,7 @@ episode per row), a fixed ``cfg.seed`` and a varied serve-pool seed per batch.
     PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python \
         train/bc_teacher.py --mode all --episodes 1600
     ... --mode dagger --policy-in policies/bc_teacher.pt --dagger-episodes 320
+    ... --view --policy-in policies/bc_teacher.pt --view-episodes 8
 """
 
 from __future__ import annotations
@@ -78,7 +81,9 @@ def setup(args):
     act_cfg.decel = list(ENVELOPE["decel"])
     act_cfg.yaw_accel = float(ENVELOPE["yaw_accel"])
     cfg.algo.seed = args.cfg_seed
-    if args.backend is not None:
+    if args.view:
+        cfg.training.sim_backend = "mujoco"      # the passive viewer path
+    elif args.backend is not None:
         cfg.training.sim_backend = args.backend
     override = build_offpolicy_env_cfg_override("sac", cfg, root_dir=REPO)
     if override is not None:
@@ -339,6 +344,97 @@ def load_actor(path, hidden, device="cpu"):
     return net
 
 
+# ------------------------------------------------------------------ viewer
+def run_policy_viewer(cfg, override, params, act_cfg, actor, args):
+    """One mujoco env in ``mujoco.viewer`` at 50 Hz over a fixed serve pool.
+
+    Same playback scaffold as ``online_teacher.watch_online``: autorreset off,
+    a manual reset per episode, the Unilab ``PhysicsStateApplier`` feeding the
+    passive viewer, and the env's own ``ctrl_dt`` pacing.  The policy is the
+    distilled actor; the v2 drive envelope is already in ``act_cfg``.
+    """
+    import catch_tasks.manager_terms as met
+    import mujoco
+    import mujoco.viewer
+    from unilab.visualization.playback_state import (
+        PhysicsStateApplier,
+        assert_physics_state_playback_supported,
+    )
+
+    _, _, attach, restore = tb.install_fixed_serves(
+        params, args.view_serves, 1, args.seed, park=False)
+    env = None
+    try:
+        env, state = build_env(cfg, override, 1)
+        env.set_autoreset(False)
+        serve_env = attach(env)
+        assert_physics_state_playback_supported(env, entrypoint="bc_teacher --view")
+        mj_model = env.get_playback_model(0)
+        viz_data = mujoco.MjData(mj_model)
+        state_applier = PhysicsStateApplier(env, mj_model, env_index=0)
+        ctrl_dt = float(env.cfg.ctrl_dt)
+        device = env.device
+
+        obs = state.obs["obs"]
+        print(f"[view] policy {args.policy_in or args.out}  mujoco  "
+              f"{args.view_serves} fixed serves (seed {args.seed})  "
+              f"ctrl {ctrl_dt:.3f}s  vmax={list(act_cfg.vmax)} "
+              f"accel={list(act_cfg.accel)} decel={list(act_cfg.decel)}", flush=True)
+        episode, caught_total, best_gap = 0, 0, np.inf
+        with mujoco.viewer.launch_passive(mj_model, viz_data) as viewer:
+            if hasattr(viewer, "cam"):
+                viewer.cam.lookat[:] = (-8.0, 0.0, 0.6)
+                viewer.cam.distance = 9.0
+                viewer.cam.azimuth = 90.0
+                viewer.cam.elevation = -20.0
+
+            while viewer.is_running():
+                t0 = time.perf_counter()
+                serve = int(serve_env[0])
+                with torch.no_grad():
+                    action = actor(obs.detach().float().cpu()).to(
+                        device=device, dtype=torch.float32)
+                state = env.step(action)
+                ended = bool((state.terminated | state.truncated)[0])
+                caught = bool(env.termination_manager.get_term("caught")[0])
+
+                ball_t, _ = met._ball(env)
+                robot_t = met._robot(env)[0]
+                ball = ball_t[0].detach().cpu().numpy()
+                robot = robot_t[0].detach().cpu().numpy()
+                best_gap = min(best_gap, float(np.hypot(robot[0] - ball[0],
+                                                        robot[1] - ball[1])))
+
+                state_applier.apply(env.get_physics_state_snapshot()[0], viz_data)
+                viewer.sync()
+
+                if ended:
+                    term = next(
+                        (name for name, value in
+                         env.termination_manager.get_active_iterable_terms(0) if value[0]),
+                        "ended")
+                    caught_total += int(caught)
+                    print(f"[view] ep {episode:3d}  serve {serve:2d}  {term:9s}  "
+                          f"caught={int(caught)}  total {caught_total}/{episode + 1}  "
+                          f"ball-gap {best_gap:.3f} m", flush=True)
+                    episode += 1
+                    if args.view_episodes and episode >= args.view_episodes:
+                        break
+                    env.reset(torch.as_tensor([0], dtype=torch.int64, device=device))
+                    obs = env.get_observations()["obs"]
+                    best_gap = np.inf
+                else:
+                    obs = state.obs["obs"]
+
+                elapsed = time.perf_counter() - t0
+                if ctrl_dt - elapsed > 0.0:
+                    time.sleep(ctrl_dt - elapsed)
+    finally:
+        if env is not None:
+            env.close()
+        restore()
+
+
 # -------------------------------------------------------------------- main
 def strata_report(cfg, override, params, model, act_cfg, args):
     """Cold policy rollout on fixed pools + the teacher's |y| strata.
@@ -408,6 +504,12 @@ def main() -> None:
     ap.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--calib-envs", type=int, default=64)
     ap.add_argument("--data", default="/tmp/bc_teacher/demos.npz")
+    ap.add_argument("--view", action="store_true",
+                    help="drive one mujoco env with the saved policy in mujoco.viewer")
+    ap.add_argument("--view-serves", type=int, default=8,
+                    help="fixed serve pool size for --view")
+    ap.add_argument("--view-episodes", type=int, default=0,
+                    help="stop the viewer after N episodes (0 = until the window closes)")
     ap.add_argument("--policy-in", default=None)
     ap.add_argument("--out", default="policies/bc_teacher.pt")
     ap.add_argument("--hidden", type=int, default=512)
@@ -429,7 +531,13 @@ def main() -> None:
     cfg, override, params, act_cfg = setup(args)
     print(f"task {args.task}  backend {cfg.training.sim_backend}  "
           f"serve {args.speed} r{args.radius} aim {args.aim}  "
-          f"envs {args.envs}  cfg_seed {args.cfg_seed}", flush=True)
+          f"envs {1 if args.view else args.envs}  cfg_seed {args.cfg_seed}", flush=True)
+    if args.view:
+        actor = load_actor(args.policy_in or args.out, args.hidden)
+        run_policy_viewer(cfg, override, params, act_cfg, actor, args)
+        print(f"done in {time.perf_counter() - t_start:.1f}s", flush=True)
+        return
+
     model = calibrate(cfg, override, params, args)
 
     if args.mode == "strata":
