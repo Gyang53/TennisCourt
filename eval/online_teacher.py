@@ -40,18 +40,39 @@ uses, evaluated on the engine trajectory.  "Before" is the analytic model
 (``ball_physics.fly_step`` + ``bounce_cor`` + ``TANGENT_LOSS``), "after" is the
 fitted model.
 
-Measured (2026-12-01, stock envelope, fresh env per batch, pool seeds 1234-1237;
-GPU contact ordering is non-deterministic, reruns vary by +-2 serves):
+Measured (2026-12-01, fresh env per batch, pool seeds 1234-1237; GPU contact
+ordering is non-deterministic, reruns vary by +-2 serves).  Two drive envelopes
+are compared; the ``--controller`` preset owns the choice:
 
-* mjwarp, 4 x 64 cold: online **89.8%** (230/256, per-batch 59/58/53/60) vs the
-  recorded-target oracle **96.9%** (248/256).  Lateral extremes (|y| >= 3 m)
-  are the residual gap: online 76% vs oracle 97%; |y| < 3 m online 97.7%.
-* mujoco, 2 x 64 cold: online **92.2%** (118/128, per-batch 59/59) vs oracle
-  **96.1%** (123/128).  The fitted constants are the same physics: drag
-  0.02123 1/m (0.953 x DRAG_K, component-wise), cor 0.744, tangent x/y
-  1.000/0.859 (mjwarp: 0.02120, 0.744, 1.000/0.859).
-* With the literal full-band first-entry target a separate mjwarp run scores
-  86.7% (222/256).
+* ``legacy`` (stock envelope vmax 4.0/4.5, accel 5): mjwarp 4 x 64 **89.5%**
+  (229/256, per-batch 59/58/52/60; the shipped run measured 89.8%) and mujoco
+  2 x 64 **92.2%** (118/128, per-batch 59/59).  Lateral extremes (|y| >= 3 m)
+  are the gap: 76%/84% online vs 99%/97% oracle.
+* ``new`` (default; lateral-only envelope vmax 4.0/5.5, accel 5/8): mujoco
+  4 x 64 **96.5%** (247/256) with |y| < 1.5 m **100%** (28/28), 1.5-3 m
+  **98.0%** (145/148), |y| >= 3 m **96.1%** (73/76); mjwarp 2 x 64 **96.1%**
+  (123/128) with |y| >= 3 m **100%** (32/32).  The fitted constants are the
+  same physics in both backends: drag 0.02123 1/m (0.953 x DRAG_K,
+  component-wise), cor 0.744, tangent x/y 1.000/0.859.
+
+Why the lateral axis is the binding limit: the deployed mid-band target lies
+~0.5 m beyond the recorded first-entry point (later along the descent), so at
+|y| >= 3 m it sits at the edge of the stock lateral reach.  The robot arrived
+0.18-0.2 m short/off laterally, and the ball then clipped the cage side wall
+(inner face 0.184 m - 0.0335 m ball radius, i.e. an effective lateral tolerance
+of ~0.15 m) instead of entering the mouth.  Raising only the lateral axis makes
+the point reachable and cuts the body-frame lateral error at the catch time
+(|rel_x| at |y| >= 3 m) from 0.125 m to 0.03 m; the oracle gains too
+(76/76 at |y| >= 3 m), so it is a drive-capability gain, not a controller trick.
+
+Hypotheses measured one at a time (mujoco 2 x 64, same pools) and not adopted:
+the full-band first-entry target (16/32 at |y| >= 3 m: the top-edge target is
+restitution-scatter sensitive), ``--pred-select maxmargin`` (26/32: the later
+window is farther and still unreachable), a 0.6 s post-bounce target latch
+(neutral: 27/32 with the stock envelope, +1 serve with the lateral one; kept as
+an opt-in ``--latch-time`` knob), and the full raised envelope vmax 5.0/5.5,
+accel 8 (112/128 total: the raised forward axis over-travels and loses both
+precision and the small-|y| catches).
 
 The fitted predictor's catch point lies on the recorded trajectory within
 1.4 cm perpendicular / 0.9 cm along-track; the isotropic fit leaves 14 cm
@@ -67,7 +88,12 @@ all four batches.
 
     PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python eval/online_teacher.py
     PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python eval/online_teacher.py \
-        --backend mujoco --cold-batches 2
+        --backend mujoco --cold-batches 4          # new default, lateral-only drive
+    PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python eval/online_teacher.py \
+        --backend mujoco --cold-batches 2 --controller legacy   # shipped numbers
+    PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python eval/online_teacher.py \
+        --backend mujoco --cold-batches 2 --controller new --pred-band full \
+        --latch-time 0.6 --pred-select maxmargin --envelope raised  # experiment knobs
     PYTHONNOUSERSITE=1 /home/yangg/data/miniforge3/envs/ms/bin/python eval/online_teacher.py \
         --view            # one mujoco env, live mujoco.viewer at 50 Hz, fitted predictor
 """
@@ -111,6 +137,29 @@ MAX_STEPS = 400
 MAX_RECORD_STEPS = 400
 PRED_DT = 0.002                       # prediction integrator step [s]
 PRED_HORIZON = 4.0                    # [s] forward search
+
+# Deployable controller presets.  ``legacy`` is the shipped controller (target
+# refreshed every step, reach test from home, mid band, stock drive).  ``new``
+# is the cold-run winner: the same target policy with the lateral-only drive
+# envelope (forward axis unchanged), which removes the large-|y| reach shortfall
+# (the target sits ~0.5 m beyond the recorded first entry).  The latch/selection
+# knobs are measured neighbours, not part of the winner.
+CONTROLLERS = {
+    "legacy": {"latch_time": None, "latch_bounce": True,
+               "pred_select": "first", "reach_origin": "home",
+               "envelope": "stock"},
+    "new": {"latch_time": None, "latch_bounce": True,
+            "pred_select": "first", "reach_origin": "home",
+            "envelope": "lateral"},
+}
+DRIVE_ENVELOPES = {
+    "stock": None,
+    # raise only the lateral axis: forward speed/accel stay at the stock limits
+    "lateral": {"vmax": [4.0, 5.5, 3.0], "accel": [5.0, 8.0],
+                "decel": [5.0, 8.0], "yaw_accel": 3.0},
+    "raised": {"vmax": [5.0, 5.5, 3.6], "accel": [8.0, 8.0],
+               "decel": [6.0, 6.0], "yaw_accel": 4.5},
+}
 
 
 # --------------------------------------------------------------- ball model
@@ -186,8 +235,16 @@ def _reachable(t_remaining: np.ndarray, vmax: float, accel: float, cap: float = 
     return np.minimum(np.maximum(dist, 0.0), cap)
 
 
+def _time_needed(dist: np.ndarray, vmax: float, accel: float, cap: float = 6.0):
+    """Inverse of ``_reachable``: time to cover ``dist`` from rest (triangular)."""
+    d = np.clip(np.asarray(dist, dtype=np.float64), 0.0, cap)
+    return np.where(d <= 0.5 * vmax * vmax / accel,
+                    np.sqrt(2.0 * d / accel), d / vmax + 0.5 * vmax / accel)
+
+
 def predict_targets(ball_pos, ball_vel, age, model: BallModel, *, max_t: float = PRED_HORIZON,
-                    band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH)):
+                    band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH),
+                    origin: np.ndarray | None = None, select: str = "first"):
     """First reachable cage-band crossing ahead of the observed ball state.
 
     ``ball_pos``/``ball_vel`` are (n, 3), ``age`` is (n,) seconds since the serve.
@@ -200,18 +257,31 @@ def predict_targets(ball_pos, ball_vel, age, model: BallModel, *, max_t: float =
     cage band; the deployed predictor aims at the middle of it because the
     engine's per-serve restitution scatter (+-0.03) shifts the *first* entry by
     1-2 control samples, while the middle leaves ~0.18 m of vertical margin.
+
+    ``origin`` (n, 2) is where the reach test starts from; ``None`` is ``HOME``
+    (the record rule).  The deployed controller passes the robot's live position
+    so a crossing stays "reachable" in the last seconds, when the distance from
+    home alone would reject it.  ``select``:
+      ``first``      the first stock-reachable crossing (legacy);
+      ``maxmargin``  the stock-reachable crossing with the most slack
+                     ``(t_abs - REACTION) - time_needed(dist)``, i.e. a later,
+                     slower window when the first one is tight.
     """
     band_low, band_high = band
     p = np.array(ball_pos, dtype=np.float64, copy=True)
     v = np.array(ball_vel, dtype=np.float64, copy=True)
     age = np.asarray(age, dtype=np.float64).reshape(-1)
     n = p.shape[0]
+    home_xy = (HOME.reshape(1, 2) if origin is None
+               else np.asarray(origin, dtype=np.float64).reshape(-1, 2))
     xy = np.full((n, 2), np.nan)
     tt = np.full(n, np.nan)
     relaxed_xy = np.full((n, 2), np.nan)
     relaxed_t = np.full(n, np.nan)
     found = np.zeros(n, dtype=bool)
     relaxed = np.zeros(n, dtype=bool)
+    margin = np.full(n, -np.inf)
+    max_margin = select == "maxmargin"
 
     def probe(p_now, t_abs):
         z = p_now[:, 2]
@@ -223,15 +293,21 @@ def predict_targets(ball_pos, ball_vel, age, model: BallModel, *, max_t: float =
         )
         if not band.any():
             return
-        dist = np.hypot(p_now[:, 0] - HOME[0], p_now[:, 1] - HOME[1])
+        dist = np.hypot(p_now[:, 0] - home_xy[:, 0], p_now[:, 1] - home_xy[:, 1])
         remaining = t_abs - REACTION
         stock = band & (dist <= _reachable(remaining, LATERAL_V, STOCK_ACCEL))
-        new = stock & ~found
+        if max_margin:
+            slack = remaining - _time_needed(dist, LATERAL_V, STOCK_ACCEL)
+            new = stock & (slack > margin)
+        else:
+            new = stock & ~found
         if new.any():
             idx = np.flatnonzero(new)
             xy[idx] = p_now[idx, :2]
             tt[idx] = t_abs[idx]
             found[idx] = True
+            if max_margin:
+                margin[idx] = slack[idx]
         cand = band & ~found & ~relaxed & (
             dist <= _reachable(remaining, LATERAL_V_HI, ACCEL_HI))
         if cand.any():
@@ -249,7 +325,7 @@ def predict_targets(ball_pos, ball_vel, age, model: BallModel, *, max_t: float =
         if k % nsub:
             continue
         probe(p, age + k * model.dt)
-        if found.all():
+        if not max_margin and found.all():
             break
     out_xy = np.where(found[:, None], xy, relaxed_xy)
     out_t = np.where(found, tt, relaxed_t)
@@ -618,13 +694,22 @@ def _teacher_action(pos, quat, lin, ball_vel, tgt, tgt_t, row_valid, age, act_cf
 
 def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
                   count: int, max_steps: int, act_cfg,
-                  band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH)):
+                  band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH), *,
+                  latch_time: float | None = None, latch_bounce: bool = True,
+                  pred_select: str = "first", reach_origin: str = "home"):
     """Drive to the online-predicted target every step and score ``caught``.
 
     The action mapping, yaw facing, urgency, stopping cap and metrics are the
     ``teacher_baseline.replay`` ones; only the target source differs.  The last
     valid prediction is kept when a step yields no new crossing (the controller
     coasts only before the first prediction).
+
+    ``latch_time`` (seconds, ``None`` = legacy) freezes the target the first time
+    a prediction's remaining time is that close (and, with ``latch_bounce``, the
+    ball has visibly bounced), so the last-metre target cannot jump between the
+    control-grid samples.  ``reach_origin="robot"`` runs the predictor's reach
+    test from the live robot position instead of home.  The defaults reproduce
+    the legacy controller exactly.
     """
     import catch_tasks.manager_terms as met
     from unilab.utils.math import quat_apply_inverse
@@ -639,6 +724,8 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
     goal_valid = np.zeros(total, dtype=bool)
     last_xy = np.full((total, 2), np.nan, dtype=np.float64)
     switches = np.zeros(total, dtype=np.int64)
+    latched = np.zeros(total, dtype=bool)
+    latch_age = np.full(total, np.nan, dtype=np.float64)
 
     age = np.zeros(n, dtype=np.float64)
     best_err = np.full(n, np.inf)
@@ -647,6 +734,17 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
     # closest the ball came to being inside the cage box (0 = inside)
     cage_min = np.full(n, np.inf)
     cage_rel = np.zeros((n, 3))
+    # per-serve outcome telemetry (serve ids are unique within a batch)
+    arrival_s = np.full(total, np.nan)
+    timing_s = np.full(total, np.nan)
+    gap_s = np.full(total, np.nan)
+    cage_s = np.full(total, np.nan)
+    crit_goal = np.full((total, 2), np.nan)
+    crit_rel = np.full((total, 3), np.nan)
+    crit_seen = np.zeros(total, dtype=bool)
+    hist: dict[int, list[list[float]]] = {}
+    prev_vz = np.full(n, np.nan)
+    bounced = np.zeros(n, dtype=bool)
     wz_abs_sum, wz_steps = 0.0, 0
     tilt_sum, tilt_count, tilt_max = 0.0, 0, 0.0
     arrival, timing, gaps = [], [], []
@@ -664,13 +762,25 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
 
         # ---- online prediction from the observed ball state at this age
         ball_pos, ball_vel = met._ball(env)
+        pos, quat, lin = met._robot(env)
         ball_np = ball_pos.detach().cpu().numpy().astype(np.float64)
         vel_np = ball_vel.detach().cpu().numpy().astype(np.float64)
-        pred, pred_ok = predict_targets(ball_np, vel_np, age, model, band=band)
+        bounced |= np.isfinite(prev_vz) & (prev_vz < 0.0) & (vel_np[:, 2] > 0.0)
+        prev_vz = vel_np[:, 2].copy()
+        origin = (pos[:, :2].detach().cpu().numpy().astype(np.float64)
+                  if reach_origin == "robot" else None)
+        pred, pred_ok = predict_targets(ball_np, vel_np, age, model, band=band,
+                                        origin=origin, select=pred_select)
         for row in range(n):
             serve = int(ids_np[row])
             active = 0 <= serve < total
-            if active and pred_ok[row]:
+            if active and pred_ok[row] and not latched[serve]:
+                t_rem = float(pred[row, 2] - age[row])
+                if (latch_time is not None and t_rem <= latch_time
+                        and (not latch_bounce or bounced[row])):
+                    latched[serve] = True
+                    latch_age[serve] = float(age[row])
+            if active and pred_ok[row] and not latched[serve]:
                 goal[serve] = np.clip(pred[row, :2], -safe, safe)
                 goal_t[serve] = pred[row, 2]
                 goal_valid[serve] = True
@@ -703,7 +813,6 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
         tgt_t = torch.as_tensor(np.nan_to_num(goal_t[clipped], nan=1e6, posinf=1e6),
                                 dtype=torch.float32, device=device) - ARRIVE_LEAD
 
-        pos, quat, lin = met._robot(env)
         action = _teacher_action(pos, quat, lin, ball_vel, tgt, tgt_t, row_valid, age, act_cfg)
 
         state = env.step(action)
@@ -711,14 +820,19 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
         caught = env.termination_manager.get_term("caught").detach().cpu().numpy().astype(bool)
         age += DT
         wz = met._robot_ang_vel(env)[:, 2].abs().detach().cpu().numpy()
-        ball_t = met._ball(env)[0]
+        ball_t, ball_v_t = met._ball(env)
         ball = ball_t.detach().cpu().numpy()
+        ball_v = ball_v_t.detach().cpu().numpy()
         robot_t, quat, _ = met._robot(env)
         robot = robot_t.detach().cpu().numpy()
         rel = quat_apply_inverse(quat, ball_t - robot_t).detach().cpu().numpy()
         quat_np = quat.detach().cpu().numpy()
         up_z = np.clip(1.0 - 2.0 * (quat_np[:, 1] ** 2 + quat_np[:, 2] ** 2), -1.0, 1.0)
         tilt = np.degrees(np.arccos(up_z))
+        yaw_np = np.arctan2(2.0 * (quat_np[:, 0] * quat_np[:, 3]
+                                   + quat_np[:, 1] * quat_np[:, 2]),
+                            1.0 - 2.0 * (quat_np[:, 2] ** 2 + quat_np[:, 3] ** 2))
+        face_np = np.arctan2(-ball_v[:, 0], ball_v[:, 1])
 
         for row in range(n):
             serve = int(serve_of_env[row])
@@ -755,16 +869,37 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
                         best_err[row],
                         math.hypot(robot[row, 0] - goal[serve, 0],
                                    robot[row, 1] - goal[serve, 1]))
+                # state at the first control sample at/after the recorded catch
+                # time, and a short trace around it (debug only)
+                t_ref = float(rec.times[serve])
+                if not crit_seen[serve] and age[row] >= t_ref:
+                    crit_seen[serve] = True
+                    if goal_valid[serve]:
+                        crit_goal[serve] = goal[serve]
+                    crit_rel[serve] = rel[row]
+                if -1.0 <= age[row] - t_ref <= 0.1:
+                    hist.setdefault(serve, []).append([
+                        float(age[row]), float(goal[serve, 0]), float(goal[serve, 1]),
+                        float(goal_t[serve]), float(robot[row, 0]), float(robot[row, 1]),
+                        float(ball[row, 0]), float(ball[row, 1]), float(ball[row, 2]),
+                        float(rel[row, 0]), float(rel[row, 1]), float(rel[row, 2]),
+                        float(np.degrees(yaw_np[row])), float(np.degrees(face_np[row])),
+                        float(ended[row]),
+                    ])
             if ended[row]:
                 if outcome[serve] < 0:
                     outcome[serve] = int(caught[row])
                     if scored and np.isfinite(best_gap[row]):
                         if goal_valid[serve] and np.isfinite(best_err[row]):
                             arrival.append(float(best_err[row]))
+                            arrival_s[serve] = float(best_err[row])
                         timing.append(abs(float(best_gap_t[row]) - float(rec.times[serve])))
+                        timing_s[serve] = abs(float(best_gap_t[row]) - float(rec.times[serve]))
                         gaps.append(float(best_gap[row]))
+                        gap_s[serve] = float(best_gap[row])
                         if np.isfinite(cage_min[row]):
                             cage_best.append(float(cage_min[row]))
+                            cage_s[serve] = float(cage_min[row])
                         if not caught[row]:
                             misses.append({
                                 "serve": serve,
@@ -779,12 +914,19 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
                                 "tilt": round(float(tilt[row]), 1),
                                 "robot": [round(float(robot[row, 0]), 2),
                                           round(float(robot[row, 1]), 2)],
+                                "crit_goal": [round(float(v), 2) for v in crit_goal[serve]]
+                                if np.isfinite(crit_goal[serve]).all() else None,
+                                "crit_rel": [round(float(v), 2) for v in crit_rel[serve]],
+                                "latch_age": (round(float(latch_age[serve]), 2)
+                                              if np.isfinite(latch_age[serve]) else None),
                             })
                 best_err[row] = np.inf
                 best_gap[row] = np.inf
 
         done_ids = np.flatnonzero(ended)
         age[ended] = 0.0
+        bounced[ended] = False
+        prev_vz[ended] = np.nan
         if done_ids.size:
             env.reset(torch.as_tensor(done_ids, dtype=torch.int64, device=device))
         steps += 1
@@ -818,6 +960,15 @@ def replay_online(env, rec: Recorded, model: BallModel, outcome: np.ndarray,
         "switches": switches,
         "missing_steps": missing,
         "scored_steps": scored_steps,
+        "arrival_s": arrival_s,
+        "timing_s": timing_s,
+        "gap_s": gap_s,
+        "cage_s": cage_s,
+        "crit_goal": crit_goal,
+        "crit_rel": crit_rel,
+        "latched": latched,
+        "latch_age": latch_age,
+        "hist": hist,
     }
 
 
@@ -840,7 +991,9 @@ def record_batch(cfg, override, params, count: int, envs: int, pool_seed: int):
 
 def online_batch(cfg, override, params, rec: Recorded, model: BallModel,
                  count: int, envs: int, pool_seed: int, act_cfg,
-                 band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH)):
+                 band: tuple[float, float] = (CAGE_LOW, CAGE_HIGH), *,
+                 latch_time: float | None = None, latch_bounce: bool = True,
+                 pred_select: str = "first", reach_origin: str = "home"):
     spawn, outcome, attach, restore = tb.install_fixed_serves(
         params, count, envs, pool_seed, park=False)
     same_pool = bool(np.array_equal(rec.spawn.astype(np.float32), spawn.numpy()))
@@ -850,7 +1003,9 @@ def online_batch(cfg, override, params, rec: Recorded, model: BallModel,
         env.set_autoreset(False)
         attach(env)
         metrics = replay_online(env, rec, model, outcome, count, MAX_STEPS, act_cfg,
-                                band=band)
+                                band=band, latch_time=latch_time,
+                                latch_bounce=latch_bounce, pred_select=pred_select,
+                                reach_origin=reach_origin)
     finally:
         if env is not None:
             env.close()
@@ -1062,6 +1217,22 @@ def main() -> None:
     ap.add_argument("--pred-band", choices=("full", "mid"), default="mid",
                     help="prediction height window: the full cage band (literal first "
                          "entry) or its middle third (robust to restitution scatter)")
+    ap.add_argument("--controller", choices=tuple(CONTROLLERS), default="new",
+                    help="new (default) is the cold-run winner: legacy target policy on the "
+                         "lateral-only drive envelope; legacy reproduces the shipped "
+                         "stock-envelope numbers")
+    ap.add_argument("--pred-select", choices=("first", "maxmargin"), default=None,
+                    help="crossing selection: the first reachable one or the one with the "
+                         "most reach slack (later, slower window)")
+    ap.add_argument("--reach-origin", choices=("home", "robot"), default=None,
+                    help="start point of the predictor's reach test")
+    ap.add_argument("--latch-time", type=float, default=None,
+                    help="freeze the target when its remaining time is this close [s]; "
+                         "None keeps the controller preset")
+    ap.add_argument("--latch-bounce", action=argparse.BooleanOptionalAction, default=None,
+                    help="only latch after the ball has visibly bounced (preset default)")
+    ap.add_argument("--envelope", choices=tuple(DRIVE_ENVELOPES), default=None,
+                    help="drive envelope: stock, lateral-only raised, or full raised")
     ap.add_argument("--backend", choices=("mjwarp", "mujoco"), default="mjwarp",
                     help="simulation backend for the cold evaluation")
     ap.add_argument("--view", action="store_true",
@@ -1076,6 +1247,18 @@ def main() -> None:
     pred_band = ((CAGE_LOW, CAGE_HIGH) if args.pred_band == "full"
                  else (CAGE_LOW + mid, CAGE_HIGH - mid))
 
+    # explicit flags override the preset; preset == legacy reproduces the shipped
+    # controller exactly
+    policy = dict(CONTROLLERS[args.controller])
+    for key, value in (("pred_select", args.pred_select),
+                       ("reach_origin", args.reach_origin),
+                       ("latch_time", args.latch_time),
+                       ("latch_bounce", args.latch_bounce)):
+        if value is not None:
+            policy[key] = value
+    envelope_name = args.envelope or policy["envelope"]
+    envelope = DRIVE_ENVELOPES[envelope_name]
+
     from unilab.visualization.interactive_playback import build_offpolicy_env_cfg_override
 
     cfg = tb.compose_cfg(args.task)
@@ -1087,6 +1270,11 @@ def main() -> None:
     act_cfg.accel = list(act_cfg.get("accel", [3.5, 2.5]))
     act_cfg.decel = list(act_cfg.get("decel", [5.0, 5.0]))
     act_cfg.yaw_accel = float(act_cfg.get("yaw_accel", 3.0))
+    if envelope is not None:
+        act_cfg.vmax = list(envelope["vmax"])
+        act_cfg.accel = list(envelope["accel"])
+        act_cfg.decel = list(envelope["decel"])
+        act_cfg.yaw_accel = float(envelope["yaw_accel"])
     cfg.algo.seed = args.cfg_seed
     cfg.training.sim_backend = "mujoco" if args.view else args.backend
     override = build_offpolicy_env_cfg_override("sac", cfg, root_dir=REPO)
@@ -1104,6 +1292,9 @@ def main() -> None:
     print(f"serve {OmegaConf.to_container(params)}  action vmax={list(act_cfg.vmax)} "
           f"accel={list(act_cfg.accel)} decel={list(act_cfg.decel)}  "
           f"pred band {pred_band[0]:.2f}-{pred_band[1]:.2f} (body frame)")
+    print(f"controller {args.controller}: pred_select={policy['pred_select']} "
+          f"reach_origin={policy['reach_origin']} latch={policy['latch_time']} "
+          f"latch_bounce={policy['latch_bounce']}  envelope={envelope_name}")
 
     if args.view:
         run_viewer(cfg, override, params, act_cfg, args)
@@ -1163,7 +1354,9 @@ def main() -> None:
         pool_seed = args.seed + b
         out_o, met_o, same_o = online_batch(
             cfg, override, params, rec, fit["comp"], count, envs, pool_seed, act_cfg,
-            band=pred_band)
+            band=pred_band, latch_time=policy["latch_time"],
+            latch_bounce=policy["latch_bounce"], pred_select=policy["pred_select"],
+            reach_origin=policy["reach_origin"])
         out_r, met_r, same_r = oracle_batch(
             cfg, override, params, rec, count, envs, pool_seed, act_cfg)
         caught_o = int((out_o[:count] == 1).sum())
@@ -1180,6 +1373,18 @@ def main() -> None:
     def combine(parts):
         out = np.concatenate([p[0][:count] for p in parts])
         met = [p[1] for p in parts]
+
+        def per_serve(key, width=None, fill=np.nan):
+            chunks = []
+            for m, p in zip(met, parts):
+                total = len(p[0])
+                arr = m.get(key)
+                if arr is None:
+                    arr = (np.full((total, width), fill) if width
+                           else np.full(total, fill))
+                chunks.append(np.asarray(arr)[:count])
+            return np.concatenate(chunks)
+
         arrival = [x for m in met for x in m["arrival"]]
         timing = [x for m in met for x in m["timing"]]
         gaps = [x for m in met for x in m["gaps"]]
@@ -1206,6 +1411,16 @@ def main() -> None:
             "tilt_mean": np.mean([m["tilt_mean"] for m in met]),
             "tilt_max": max(m["tilt_max"] for m in met),
             "yaw_mean": np.mean([m["yaw_mean"] for m in met]),
+            "arrival_s": per_serve("arrival_s"),
+            "timing_s": per_serve("timing_s"),
+            "gap_s": per_serve("gap_s"),
+            "cage_s": per_serve("cage_s"),
+            "crit_goal": per_serve("crit_goal", width=2),
+            "crit_rel": per_serve("crit_rel", width=3),
+            "latched": per_serve("latched", fill=False),
+            "latch_age": per_serve("latch_age"),
+            "hist": {(b, serve): rows for b, m in enumerate(met)
+                     for serve, rows in m.get("hist", {}).items()},
         }
 
     online = combine(online_parts)
@@ -1266,6 +1481,10 @@ def main() -> None:
         ("|y| 1.5-3", (tgt_y >= 1.5) & (tgt_y < 3.0)),
         ("|y|>=3", tgt_y >= 3.0),
     ]
+    def nmean(values) -> float:
+        v = np.asarray(values, dtype=np.float64)
+        return float(np.nanmean(v)) if np.isfinite(v).any() else float("nan")
+
     for label, mask in strata:
         n_s = int(mask.sum())
         if n_s == 0:
@@ -1277,6 +1496,14 @@ def main() -> None:
               f"({rate(int(out_o[mask].sum()), n_s):.1f}%)  "
               f"oracle {int(out_r[mask].sum()):3d} "
               f"({rate(int(out_r[mask].sum()), n_s):.1f}%)   {err}")
+        crit = online["crit_rel"][mask]
+        print(f"             arrival {nmean(online['arrival_s'][mask]):.3f} m  "
+              f"timing {nmean(online['timing_s'][mask]):.3f} s  "
+              f"ball-gap {nmean(online['gap_s'][mask]):.3f} m  "
+              f"cage {nmean(online['cage_s'][mask]):.3f} m  "
+              f"crit |rel_x| {nmean(np.abs(crit[:, 0])):.3f} "
+              f"|rel_y| {nmean(np.abs(crit[:, 1])):.3f}  "
+              f"latched {100.0 * nmean(online['latched'][mask].astype(np.float64)):.0f}%")
 
     if args.debug:
         print("-" * 100)
@@ -1284,7 +1511,14 @@ def main() -> None:
         for miss in online["misses"]:
             print(f"  batch={miss['batch']} serve={miss['serve']} goal={miss['goal']} "
                   f"target={miss['target']} t={miss['t']} gap={miss['gap']} "
-                  f"cage={miss['cage']} rel={miss['rel']} robot={miss['robot']}")
+                  f"cage={miss['cage']} rel={miss['rel']} robot={miss['robot']} "
+                  f"crit_goal={miss['crit_goal']} crit_rel={miss['crit_rel']} "
+                  f"latch_age={miss['latch_age']}")
+            for r in online["hist"].get((miss["batch"], miss["serve"]), []):
+                print(f"      t={r[0]:.2f} goal=({r[1]:.2f},{r[2]:.2f}) gt={r[3]:.2f} "
+                      f"robot=({r[4]:.2f},{r[5]:.2f}) ball=({r[6]:.2f},{r[7]:.2f},{r[8]:.2f}) "
+                      f"rel=({r[9]:.2f},{r[10]:.2f},{r[11]:.2f}) "
+                      f"yaw={r[12]:.0f} face={r[13]:.0f} end={int(r[14])}")
     print(f"elapsed {time.perf_counter() - started:.1f}s")
     print("=" * 100)
 
