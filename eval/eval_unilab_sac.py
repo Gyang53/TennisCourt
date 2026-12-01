@@ -96,6 +96,8 @@ def install_fixed_serves(params, count: int, envs: int, seed: int = 1234):
     )
     outcome = np.full(total, -1, dtype=np.int8)
     serve_of_env = np.full(envs, -1, dtype=np.int64)
+    round_of_env = np.zeros(envs, dtype=np.int64)
+    prior_serve = np.full(envs, -1, dtype=np.int64)
     cursor = {"next": 0, "slice": (0, 0)}
     original = met.reset_catch_wheel
 
@@ -103,6 +105,13 @@ def install_fixed_serves(params, count: int, envs: int, seed: int = 1234):
         n = int(env_ids.numel())
         if n == 0:
             return
+        # Remember which serve the ending episode had: the autoreset hands out a
+        # new one inside the same step, so after env.step() serve_of_env already
+        # points at the next episode.  The caller credits the outcome to
+        # prior_serve below.
+        rows = env_ids.detach().cpu().numpy()
+        prior_serve[rows] = serve_of_env[rows]
+        round_of_env[rows] += 1
         start = cursor["next"]
         cursor["next"] += n
         if start + n > total:                      # pool exhausted: stop serving new pairings
@@ -119,7 +128,7 @@ def install_fixed_serves(params, count: int, envs: int, seed: int = 1234):
 
     met.reset_catch_wheel = reset_wheel
     met.sample_serves = take
-    return outcome, serve_of_env
+    return outcome, serve_of_env, prior_serve, round_of_env
 
 
 def main() -> None:
@@ -148,6 +157,8 @@ def main() -> None:
     ap.add_argument("--pool-seed", type=int, default=1234, help="seed of the fixed serve pool")
     ap.add_argument("--backend", default=None,
                     help="override training.sim_backend (e.g. motrix to check sim2sim transfer)")
+    ap.add_argument("--round-stats", action="store_true",
+                    help="tally catches by episode index per env (diagnoses carry-over state)")
     ap.add_argument("--stats", action="store_true",
                     help="report chassis yaw-rate / tilt statistics over the rollout")
     args = ap.parse_args()
@@ -172,6 +183,9 @@ def main() -> None:
         act_cfg.yaw_accel = float(args.yaw_accel)
     if args.backend is not None:
         cfg.training.sim_backend = args.backend
+    # Without this the env draws its own seed (secrets.randbits) and the
+    # bootstrap staggers initial episode counters at random.
+    cfg.seed = args.seed
 
     # The task config points its terms at the repo-vendored ``catch_tasks`` module;
     # the env registry stays UniLab's (its own copy owns the env names), exactly
@@ -185,6 +199,7 @@ def main() -> None:
     override = build_offpolicy_env_cfg_override("sac", cfg, root_dir=REPO)
     fixed = (install_fixed_serves(params, args.fixed_serves, args.envs, args.pool_seed)
              if args.fixed_serves else None)
+    round_counts: dict[int, list[int]] = {}
     env = registry_env_factory(task_name, backend)(args.envs, override)
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -201,6 +216,10 @@ def main() -> None:
     started = time.perf_counter()
     try:
         state = env.init_state()
+        # The bootstrap staggers episode counters (0..max) so rows desynchronize;
+        # for evaluation that silently truncates the first episode of each row.
+        state.info["steps"].zero_()
+        env.episode_length_buf.zero_()
         while (fixed is not None or sum(counts.values()) < args.episodes) and ep_steps < limit:
             obs = state.obs["obs"].detach().float().cpu()
             with torch.no_grad():
@@ -221,10 +240,16 @@ def main() -> None:
                     stats["wz_cmd"].append(cmd[keep.cpu()].detach().cpu())
                     stats["tilt"].append(tilt[keep].detach().cpu())
             if fixed is not None:
-                outcome, serve_of_env = fixed
+                outcome, prior = fixed[0], fixed[2]
                 caught = env.termination_manager.get_term("caught").detach().cpu().numpy().astype(bool)
                 rows = np.flatnonzero(ended)
-                outcome[serve_of_env[rows]] = caught[rows]
+                served = prior[rows]
+                outcome[served[served >= 0]] = caught[rows][served >= 0]
+                if args.round_stats:
+                    rnd = fixed[3][rows] - 1
+                    for r, c in zip(rnd, caught[rows]):
+                        slot = round_counts.setdefault(int(r), [0, 0])
+                        slot[0] += int(c); slot[1] += 1
             for section in (state.info, state.info.get("log", {})):
                 for key, value in section.items():
                     if key.startswith("Episode_Termination/"):
@@ -260,6 +285,10 @@ def main() -> None:
         print(f"YAW >1.5    {100.0 * np.mean(wz > 1.5):.1f}% of steps   "
               f">2.5 {100.0 * np.mean(wz > 2.5):.1f}%")
         print(f"TILT        mean {tilt.mean():.1f}  max {tilt.max():.1f} deg")
+    if args.round_stats and round_counts:
+        for r in sorted(round_counts):
+            c, n = round_counts[r]
+            print(f"ROUND {r:2d}    {c}/{n} = {100.0 * c / max(n, 1):.1f}%")
     if paired is not None:
         scored = paired[:args.fixed_serves]
         done = scored >= 0
