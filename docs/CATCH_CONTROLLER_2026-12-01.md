@@ -1,4 +1,4 @@
-# 可用版接球控制器存档（v1 17:30 / v2 18:08 CST，2026-12-01）
+# 接球控制器与蒸馏策略存档（v1 17:30 / v2 18:08 / 策略 18:32 CST，2026-12-01）
 
 **状态：可部署。v2 冷启动 96.1%（MuJoCo 与 mjwarp 一致），v1 92.2% 保留可复现。**
 基准提交：v1 `21e8ab5`，v2 `online_teacher.py` 默认控制器。本文记录两版的模型、代码与演示方式。
@@ -96,3 +96,27 @@ DISPLAY=:0 $PY eval/online_teacher.py --view
 - 恢复系数逐球 ±0.027 的散布在反弹前不可观测，构成不可约的垂直入窗抖动。
 - mjwarp 边界碰撞非确定性 ±1–2 球；以 MuJoCo 数字为准。
 - `--view` 需要图形会话（`DISPLAY`）。
+
+## 蒸馏策略 `policies/bc_teacher.pt`（18:32 CST）
+
+把 v2 在线控制器蒸馏成 61→512→256→128→3（LayerNorm+SiLU+tanh）策略，格式与 `eval/eval_unilab_sac.py` 直接兼容。
+
+| 阶段 | 数据 | 冷启动（MuJoCo） |
+| --- | --- | --- |
+| BC | 1600 局 / 164,814 对（teacher 自身 94.9%） | 74.2%（4×64） |
+| **BC + DAgger 1 轮** | +640 局 / 76,776 个访问状态（合计 241,590） | **98.4%**（5×64：315/320） |
+
+mjwarp 同口径 98.4%（189/192）。分层：`|y|<1.5` 96.9%、`1.5–3` 99.3%、`≥3` 100%；可达球 99.2%；动作饱和率 0.00%。在 teacher 自己的冷启动池上策略 96.9%，高于 teacher 的 95.3%。
+
+训练耗时（mjwarp，64 envs）：BC 采样+训练 231 s，DAgger 轮 160 s。
+
+```bash
+# BC
+$PY train/bc_teacher.py --mode all --dagger-rounds 0 --episodes 1600   --data /tmp/bc_teacher/demos.npz --out policies/bc_teacher.pt
+# DAgger（从 BC 策略出发）
+$PY train/bc_teacher.py --mode dagger --policy-in policies/bc_teacher.pt   --data /tmp/bc_teacher/demos.npz --out policies/bc_teacher.pt   --dagger-episodes 640 --dagger-rounds 1
+# 冷启动评测（注意横向包线覆盖）
+$PY eval/eval_unilab_sac.py --ckpt policies/bc_teacher.pt --task tc_catch_wheel_narrow/mujoco   --envs 64 --fixed-serves 64 --pool-seed 3000 --seed 0   --vmax 4.0 5.5 3.0 --accel 5.0 8.0 --decel 5.0 8.0 --yaw-accel 3.0
+```
+
+注意：策略训练时用的驱动包线是 v2（横向 5.5/8），评测必须带同样的 `--vmax/--accel/--decel` 覆盖，否则动作语义不一致。
