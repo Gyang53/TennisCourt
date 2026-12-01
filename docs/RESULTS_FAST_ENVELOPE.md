@@ -81,20 +81,31 @@ python eval/eval_unilab_sac.py --ckpt <ckpt> --task tc_catch_wheel_fastv2/mjwarp
 - 同一策略在 r1.5 下换成放宽包线（5.0/5.5、accel 8）：56.2%，yaw |wz| p95 1.50，倾角尖峰 5.9°；原包线 57.4%，p95 1.14，倾角 0.5°。**r1.5 不需要放宽包线**，放大只会让车身更晃。
 - 从零训 r1.5（512 envs，`tc_catch_wheel_narrow`）在 8000 迭代只有 20.5%，SAC 在这个任务上样本效率低；对照宽窗口从零训 80k 迭代才到 40%。
 
-## 关键发现：mjwarp 的成绩不进 MotrixSim（2026-12-01 下午）
+## 关键发现：MuJoCo 能复现，MotrixSim 不能（2026-12-01 下午）
 
-同一个 checkpoint（model_58000）、同一档服务（16–20 m/s，r1.5），两个引擎：
+同一个 checkpoint（model_58000）、同一档服务（16–20 m/s，r1.5）、同一个 512 发球池：
 
-| 引擎 | 接球率 | 说明 |
-| --- | --- | --- |
-| mjwarp（训练/评测） | 58.7%（1024 固定发球）/ 49.0%（512 池） | `eval_unilab_sac.py` |
-| MotrixSim（`view_unilab_catch.py` 演示） | 0/9、1/10 | 同一策略，带训练一致的 wheel slew 仍是 1/10 |
+| 引擎 | 接球率 |
+| --- | --- |
+| mjwarp（训练） | 49.0% |
+| mujoco（CPU MuJoCo 后端） | 48.0% |
+| MotrixSim（`view_unilab_catch.py`） | 1/10 |
 
-UniLab 的 `motrix` 后端不让做对照：球是第二个 free joint，重置时报
-`Entity 'ball' capability 'reset root-state layout' is unavailable on backend 'motrix'`
-（`unibase/entity.py` 只发布配置的 base root）。也就是说 **mjwarp 环境里的分数无法在部署引擎上复现，也没法在同一个 env 里交叉验证**。
+结论：策略在 **mjwarp → MuJoCo** 之间是忠实的（1 个点差）；演示里"接不到球"是 **MotrixSim** 这一侧的偏差（或其查看器的控制/发球实现），不是包线、也不是策略本身。UniLab 的 `motrix` 后端还无法做同 env 对照：球是第二个 free joint，重置时报 `Entity 'ball' capability 'reset root-state layout' is unavailable on backend 'motrix'`。
 
-结论：演示里"接不到球"不是包线问题，也不是单个 checkpoint 的问题，而是 mjwarp 训练线与 MotrixSim 演示引擎之间的 sim2sim 鸿沟。继续在 mjwarp 上训策略，对演示和部署都没有意义；要出能看的策略，必须在 MotrixSim 链上（`catch_env.py` 参考栈）训练与评测。
+MuJoCo 实况查看：
+
+```bash
+python -m unilab.scripts.play_interactive --algo sac --task tc_catch_wheel_narrow --sim mujoco \
+  "hydra.searchpath=[file://$PWD/unilab_conf/sac]" \
+  algo.load_run=<run 目录> +algo.checkpoint=model_58000.pt \
+  interactive.action_mode=policy \
+  env.observations.policy.terms.ball_path.func=unilab.tasks.catch.mecanum.manager_terms.BallPathObservation \
+  env.observations.policy.terms.base_state.func=unilab.tasks.catch.mecanum.manager_terms.base_state \
+  env.actions.wheel_drive._target_=unilab.tasks.catch.mecanum.manager_terms.WheelDriveActionCfg
+```
+
+后三个 override 是 sim2sim 契约检查要求的：训练 run 记录的是 `unilab.tasks.catch.mecanum.manager_terms.*`，仓库 YAML 用的是等价的 `catch_tasks.*`。
 
 ### 本轮所有尝试汇总
 
@@ -104,4 +115,5 @@ UniLab 的 `motrix` 后端不让做对照：球是第二个 free joint，重置�
 | 同档续训 16k（r4.9） | 36–42% 平台，未超基线 |
 | 跨档 warm start（r4.9→r1.5） | 58.7% → 34.7%（1000 迭代内） |
 | 从零训 r1.5（24k 预算，停在 18k） | 20.5% → 20.0% → 18.1%，学不动 |
+| MuJoCo 复现同一策略 | 48.0%（与 mjwarp 49.0% 一致） |
 | MotrixSim 演示同一策略 | 1/10 |
