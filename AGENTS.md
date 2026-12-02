@@ -109,6 +109,8 @@ Editor checks: nothing is configured. `ruff`/`pytest` exist only in the `ms` env
 - `train/train_catch.py` — `ActorCritic`, `VMAX`, `pick_device`, `apply_phase`, PPO loop, curriculum; every other trainer/evaluator imports from it.
 - `eval/eval_three_tiers.py` — `TIERS = [(12–16 m/s, r0.5), (12–16, r1.5), (16–20, r4.9)]`; the reported protocol.
 - `policies/bc_teacher.pt` — distilled catch policy (61→512→256→128→3), 98.4 % cold at 16-20 m/s r1.5 with the lateral envelope (vmax 4.0/5.5/3.0, accel 5/8). `train/bc_teacher.py` reproduces it (teacher demos + DAgger).
+- `policies/bc_catch_return.pt` — two-stage policy: 95.3 % catch / 99.2 % drive-home, no teleport on success; task `tc_catch_wheel_return_narrow`, `train/bc_teacher.py --twostage`.
+- `docs/CATCH_CONTROLLER_2026-12-01.md` (model + commands), `docs/RL_LESSONS.md` (protocol lessons and SOP) — read before changing rewards or the eval loop.
 - `eval/eval_unilab_sac.py` — UniLab SAC checkpoint eval in the training env. `--fixed-serves N` makes every checkpoint face the same seeded serve pool (paired A/B); use it, the stock sampler's serving noise is ±5 pts.
 - `unilab_conf/sac/task/tc_catch_wheel_fastv2/` — fast tier on the raised drive envelope (vmax 5.0/5.5/3.6, accel 8.0, decel 6.0, yaw_accel 4.5). Numbers in `docs/RESULTS_FAST_ENVELOPE.md`.
 - `assets/tennis_catch_wheel/scene_wheel.xml` — the GPU-stack scene; `meshdir="../../"` so it must stay in its subfolder.

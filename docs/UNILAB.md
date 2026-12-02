@@ -1,5 +1,10 @@
 # UniLab integration notes
 
+> **2026-12-02:** the current catch/return pipeline (task configs, teacher
+> distillation, cold-start protocol, engine findings) is documented in
+> `unilab-motrixsim-guide.md` §6.6 and `CATCH_CONTROLLER_2026-12-01.md` /
+> `RL_LESSONS.md`. The notes below are historical integration details.
+
 Status as of this session. The catch policy itself is unaffected — see the main
 README; this file records what was tried for GPU training.
 

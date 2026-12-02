@@ -1,6 +1,23 @@
 # 交接状态（compact 后续跑从这里开始）
 
-日期：2026-11-18
+日期：2026-11-18（**2026-12-02 状态更新见下节，优先阅读**）
+
+## 2026-12-02 状态更新
+
+* **交付策略**（冷启动口径，16–20 m/s，r1.5）：
+  * `policies/bc_teacher.pt` — 单接球 **98.4%**（mujoco 与 mjwarp 一致）
+  * `policies/bc_catch_return.pt` — 接球 **95.3%** / 自行返回原点 **99.2%**，回家 4.3 s，终点 1.5 cm，成功返回零传送
+* **训练/评测入口**：`train/bc_teacher.py`（教师示范、BC、DAgger、两阶段、实况）、
+  `eval/online_teacher.py`（在线教师）、`eval/teacher_baseline.py`（oracle 上界）、
+  `eval/eval_unilab_sac.py`（策略冷启动评测）
+* **任务配置**：`unilab_conf/sac/task/tc_catch_wheel_narrow/`、`tc_catch_wheel_return_narrow/`
+* **评测口径**：每行只计第一局、固定 seed、清零初始计数器、固定发球池、按 `|y|` 分层；
+  多轮平均会虚高约 25 点（同一策略冷启动 19–26% vs 多轮 47%）
+* **引擎结论**：mjwarp ↔ MuJoCo 忠实（49.0 vs 48.0）；MotrixSim viewer 不可作判据（1/10）
+* **纯 RL 现状**：从零 SAC 在 r1.5 只有 20%、r4.9 约 40%；跨档 warm start 破坏性
+* **文档**：`CATCH_CONTROLLER_2026-12-01.md`（模型/命令）、`RL_LESSONS.md`（经验/SOP）、
+  `RESULTS_FAST_ENVELOPE.md`（放宽包线实验）
+* 最新提交 `6020eef`；origin 推送待网络恢复，`asic` 已同步
 
 ## 仓库 / 远程
 

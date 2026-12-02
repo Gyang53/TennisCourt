@@ -652,8 +652,9 @@ logs/sac/<TaskName>/<timestamp>_<backend>/run_summary.json
 `training_wall_time_sec`，比看终端日志可靠。
 
 > 这条路径是**实验/多后端对比**用的。mjwarp 的麦轮辊子接触与 MotrixSim 不一致
-> （§7.2），策略训练完必须在 MotrixSim 里复测；当前接球的生产训练仍走
-> MotrixSim 批量（`train_catch.py` / MotrixLab FastSAC）。
+> （§7.2）。2026-12-02 起，接球/返回的生产链路改为：在 mjwarp 任务里用模型教师
+> 蒸馏（见 §6.6），在 MuJoCo 上验证——`train_catch.py` / MotrixLab FastSAC 只作
+> 历史基线保留。
 
 ### 6.3 评估
 
@@ -704,6 +705,11 @@ viewer 需要 `torch`，所以用 `ms` 环境的 Python；项目 `.venv` 只有�
 它还支持 `--actions velocity`（3 维动作 + 麦轮逆解）和 `--actions four_wheel`
 （4 维轮速），用来匹配不同 checkpoint 的输出维度。
 
+> **2026-12-02 实测警告**：不要用这个 viewer 判断策略好坏。同一 checkpoint 在
+> mjwarp 49.0%、MuJoCo 48.0%，而在这个 MotrixSim viewer 里只有 1/10。viewer 只适合
+> 目检动作形态；接球率以 `eval/eval_unilab_sac.py`（mujoco/mjwarp，冷启动协议）为准。
+> 另外该 viewer 的 velocity 模式已补上训练一致的 wheel slew（10 rad/s/步）。
+
 ### 6.5 关于 `--sim motrix` 跑接球任务
 
 `src/unilab/conf/sac/task/mecanum_catch_wheel4/motrix.yaml` 存在，但当前
@@ -729,6 +735,43 @@ MotrixSim 本身完全能跑双根（`SceneData` 里两个 free joint 都在）�
 不在引擎。
 
 ---
+
+### 6.6 当前生产路径：模型教师 → BC/DAgger（2026-12-02）
+
+6.2–6.5 记录的是 UniLab 自带 owner 配置和早期 run，留作背景；当前接球与"接球→返回"
+的生产链路在 `tennis_robot` 内，用项目自己的 task 配置跑 UniLab env：
+
+| 任务 | 用途 |
+|---|---|
+| `unilab_conf/sac/task/tc_catch_wheel_narrow/{mjwarp,mujoco}.yaml` | 16–20 m/s、r1.5 单接球 |
+| `unilab_conf/sac/task/tc_catch_wheel_return_narrow/*` | 接球 → 自己开回原点 → 保持 → 下一球 |
+
+流程：
+
+1. **模型教师**（`eval/online_teacher.py`）：每步用球位姿预测接球点；球模型先从数据
+   校准（阻力 0.02123 1/m、**分量式**；恢复系数 0.744；切向 vx/vy = 1.000/0.859）。
+   冷启动 96.1%（横向专用包线 vmax 4.0/5.5/3.0、accel 5/8）。
+2. **蒸馏**（`train/bc_teacher.py`）：教师示范 1000–2000 局 → BC → 1 轮 DAgger；
+   返回段需要小动作加权（`--wsmall/--wscale/--wmin`）。
+3. **冷启动评测**（`eval/eval_unilab_sac.py` 或 `train/bc_teacher.py --mode eval`）：
+   每行一局、固定 `cfg.seed`、清零初始计数器、固定发球池、按 `|y|` 分层。
+4. **实况**：MuJoCo 窗口（`--view`）。
+
+结果：
+
+| 策略 | 冷启动 |
+|---|---|
+| 单接球 `policies/bc_teacher.pt` | 98.4%（mujoco 与 mjwarp 一致） |
+| 两阶段 `policies/bc_catch_return.pt` | 接球 95.3% / 返回 99.2%，回家 4.3 s，终点误差 1.5 cm |
+
+与旧文冲突时以本节为准：
+
+- **mjwarp → MuJoCo 忠实**（49.0 vs 48.0）；MotrixSim viewer 是异类（1/10）。
+- **多轮平均虚高约 25 点**（同一策略冷启动 19–26%，多轮平均 47%），必须按冷启动口径。
+- **纯 RL 从零训练只有 20–40%**；跨发球档 warm start 是破坏性的（58.7% → 34.7%）。
+
+详细数据与命令：`CATCH_CONTROLLER_2026-12-01.md`、`RL_LESSONS.md`、
+`RESULTS_FAST_ENVELOPE.md`。
 
 ## 7. Motrix 后端内部：批量、桥接与 sim2sim
 
@@ -867,7 +910,8 @@ print(model.get_link_poses(data)[base_i, :3])
 - [ ] `SceneData(model, batch=[32])` 的 `dof_pos` / `poses` 形状正确；
 - [ ] 渲染窗口能打开，`app.sync` 后姿态正确；
 - [ ] UniLab 里跑 1 iteration smoke，checkpoint 落盘；
-- [ ] 同一 checkpoint 在 MotrixSim viewer 里的接球率与训练评测同量级。
+- [ ] 同一 checkpoint 在 **MuJoCo 后端**里的接球率与 mjwarp 同量级（实测 49.0 vs
+      48.0）；MotrixSim viewer 只用于目检，不作为判据（同一 checkpoint 仅 1/10）。
 
 ### 8.4 继续往下读
 
