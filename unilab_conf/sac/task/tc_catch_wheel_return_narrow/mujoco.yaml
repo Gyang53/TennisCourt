@@ -1,0 +1,22 @@
+# @package _global_
+# Same two-stage narrow task on the CPU MuJoCo backend, for the interactive
+# viewer (--view --twostage).
+defaults:
+  - /task/tc_catch_wheel_return_narrow/base
+  - _self_
+
+training:
+  task_name: MecanumCatchWheelFast
+  sim_backend: mujoco
+  play_render_mode: record
+algo:
+  num_envs: 1
+  learning_starts: 100
+  max_iterations: 24000
+  save_interval: 1000
+  updates_per_step: 8
+  gamma: 0.99
+  replay_buffer_n: 1024
+  algo_params:
+    alpha_init: 0.001
+    target_entropy_ratio: 0.0

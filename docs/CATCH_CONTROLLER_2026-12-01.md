@@ -1,4 +1,4 @@
-# 接球控制器与蒸馏策略存档（v1 17:30 / v2 18:08 / 策略 18:32 CST，2026-12-01）
+# 接球控制器与策略存档（v1 17:30 / v2 18:08 / 策略 18:32（12-01）/ 两阶段 10:05（12-02））
 
 **状态：可部署。v2 冷启动 96.1%（MuJoCo 与 mjwarp 一致），v1 92.2% 保留可复现。**
 基准提交：v1 `21e8ab5`，v2 `online_teacher.py` 默认控制器。本文记录两版的模型、代码与演示方式。
@@ -129,3 +129,32 @@ DISPLAY=:0 $PY train/bc_teacher.py --view --policy-in policies/bc_teacher.pt
 ```
 
 每局输出：`outcome / caught / 累计接球 / 机器人与球最近距离`。验证：8 个固定发球全部接住（8/8，球距 0.08–0.20 m）。
+
+## 两阶段策略：接球 → 自己开回原点 → 下一球（2026-12-02 10:05 CST）
+
+需求：接到球后**不传送**，用速度控制开回 HOME=(-11.885, 0)、对准朝向、保持，再接下一条发球。
+
+环境：`tc_catch_wheel_return_narrow`（16–20 m/s，r1.5，aim -5.6，14 s 回合，v2 包线）。
+- 事件 `reset_ball_serve`：只发新球，不传送机器人；仅"返回失败"的行会被放回原点；
+- 相位：`catch_state(env).phase` 0 接球 / 1 返回，接住或 4 s 后切返回；
+- 终止：`return_complete`（到点+朝向+保持 10 步）、`robot_out`、`time_out`。
+
+训练：两阶段教师（接球段用在线控制器，返回段用 `ReturnController`）采 1600 个完整循环（487,712 条），从 `policies/bc_teacher.pt` 热启动做 BC，再 1 轮 DAgger（320 局、152,711 个访问状态）。小动作加权（`--wsmall/--wscale/--wmin`）解决最后 2–8 cm 的悬停欠驱动。
+
+| 冷启动循环（backend） | 接球 | 返回成功 | 回家耗时中位 | 最终距离 | 最终朝向 | 成功返回中的传送 |
+| --- | --- | --- | --- | --- | --- | --- |
+| mjwarp（128 循环） | **95.3%** | **99.2%** | 4.26 s | 0.0154 m | 0.02° | 0/127 |
+| MuJoCo（128 循环） | **95.3%** | **98.4%** | 4.28 s | 0.0154 m | 0.01° | 0/126 |
+
+失败：mjwarp 1/128（漏接导致返回也失败）、MuJoCo 2/128（1 个返回控制、1 个漏接）；传送次数等于返回失败次数，成功返回全部零传送。
+
+```bash
+# 冷启动循环评测（backend 可换 mujoco）
+$PY train/bc_teacher.py --twostage --mode eval --policy-in policies/bc_catch_return.pt \
+  --task tc_catch_wheel_return_narrow/mjwarp --envs 64 --eval-episodes 128 --eval-seed 5000 --no-calibrate
+# 实况：接球→开回→保持→下一球
+DISPLAY=:0 $PY train/bc_teacher.py --twostage --view --policy-in policies/bc_catch_return.pt \
+  --task tc_catch_wheel_return_narrow/mujoco --view-episodes 12 --view-serves 6 --no-calibrate
+```
+
+策略文件 `policies/bc_catch_return.pt`（同一 61→512→256→128→3 格式）。接球率比单接球策略（98.4%）低 3 个点：循环里首球从静止起步、且返回相位占用了部分控制预算；返回本身 98–99%。
