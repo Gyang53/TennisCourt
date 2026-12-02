@@ -8,7 +8,8 @@ MJCF scenes for MotrixSim, generated from the reference mecanum URDF
 > 16–20 m/s / r1.5, and `policies/bc_catch_return.pt` adds catch → drive home →
 > hold (95.3 % catch / 99.2 % return). Train with `train/bc_teacher.py`, evaluate
 > with `eval/eval_unilab_sac.py` (cold-start protocol), watch with `--view`.
-> Read `docs/CATCH_CONTROLLER_2026-12-01.md` and `docs/RL_LESSONS.md` first;
+> Read `docs/UNILAB_RL_GUIDE.md` (current UniLab RL guide),
+> `docs/CATCH_CONTROLLER_2026-12-01.md` and `docs/RL_LESSONS.md` first;
 > the older tier numbers below are historical.
 
 ## Repository layout
