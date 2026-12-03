@@ -48,3 +48,17 @@ va_sim/
 
 优先场景自带 `LeftCam`；若球在 3 m 处 <8 px，则在内存里用 `mujoco.MjSpec` 加一个
 窄 FOV 相机（不改 committed XML），参数由 recon 实测确定。
+
+## 里程碑 B：远场双流（2026-12-03）
+
+问题：VACam 256×192 只有接球前 ~0.5 s 可见球（5 m 外 ~2 px），视觉-only 闭环 9.4%。
+
+方案：加 `VAFarCam`（同视点，fovy 26°，1920×1080 渲染后裁垂直带 1920×640），球从发球
+（20–25 m）起可见；近场流保留 256×192。
+
+契约：
+- 数据 `data/train_r05_far/`：`img/`（near 256×192）+ `img_far/`（far 1920×640），
+  `index.json` 带 `near`/`far` 相机块、每局双流 `ball_visible`；
+- 模型 `VAPolicy(meta)`：`forward(near (B,T,3,192,256), far (B,T,3,640,1920), state (B,12)) -> (B,3)`；
+  meta 含 `T,H,W,Hf,Wf`、`ball_state_masked=true`（球状态通道恒屏蔽，可部署配置）；
+- 评测：`eval_va.py` 每步渲染双流，checkpoint meta 决定 T/分辨率；冷启动 64 局。

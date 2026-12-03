@@ -1,13 +1,15 @@
 """Reader for VA demonstration datasets written by ``va_sim/collect.py``.
 
-A dataset is ``data/<name>/index.json`` plus ``ep_XXXX.npz`` and
-``img/ep_XXXX_YYYY.(jpg|png)``.  Episode arrays are ``state (T,12) float32``,
+A dataset is ``data/<name>/index.json`` plus ``ep_XXXX.npz`` and per-step
+frames in ``img/`` (near, 256x192) and — for dual-stream runs —
+``img_far/`` (far band, 1920x640).  Episode arrays are ``state (T,12) float32``,
 ``action (T,3) float32`` (raw ``env.step`` units) and ``done (T,) bool``.
 
-    from va_sim.dataset import load_index, load_episode, stack_frames
-    idx = load_index("train")
-    ep = load_episode("train", 0)                 # state/action/done/caught/serve
-    frames = stack_frames("train", 0, t=20, T=4)  # (4, 3, H, W) float32 in [0,1]
+    from va_sim.dataset import load_index, load_episode, stack_frames, stack_frames_far
+    idx = load_index("train_r05_far")
+    ep = load_episode("train_r05_far", 0)              # state/action/done/caught/serve
+    near = stack_frames("train_r05_far", 0, t=20, T=4)     # (4, 3, 192, 256)
+    far = stack_frames_far("train_r05_far", 0, t=20, T=4)  # (4, 3, 640, 1920)
 """
 
 from __future__ import annotations
@@ -85,12 +87,31 @@ def load_episode(name: str | Path, i: int, root: str | Path | None = None) -> di
         }
 
 
+def camera_block(index: dict, stream: str = "near") -> dict:
+    """Camera/format block for ``stream`` (``"near"`` or ``"far"``).
+
+    Falls back to the legacy top-level near keys for indexes written before the
+    far camera existed.
+    """
+    block = index.get("cameras", {}).get(stream)
+    if block is not None:
+        return block
+    if stream == "near":
+        return {"name": index["camera"]["name"], "dir": "img",
+                "width": index["W"], "height": index["H"],
+                "frame_format": index["frame_format"]}
+    raise KeyError(f"index has no '{stream}' camera block")
+
+
 def frame_path(name: str | Path, i: int, k: int,
-               root: str | Path | None = None) -> Path:
-    """Path of frame ``k`` of episode ``i``."""
+               root: str | Path | None = None,
+               stream: str = "near") -> Path:
+    """Path of frame ``k`` of episode ``i`` for ``stream`` (near or far)."""
     base = dataset_dir(name, root)
-    fmt = load_index(name, root)["frame_format"]
-    return base / "img" / f"ep_{int(i):04d}_{int(k):04d}.{fmt}"
+    index = load_index(name, root)
+    block = camera_block(index, stream)
+    fmt = block.get("frame_format", index["frame_format"])
+    return base / block["dir"] / f"ep_{int(i):04d}_{int(k):04d}.{fmt}"
 
 
 def _read_rgb(path: Path) -> np.ndarray:
@@ -106,13 +127,8 @@ def _read_rgb(path: Path) -> np.ndarray:
     return rgb.astype(np.float32) / 255.0
 
 
-def stack_frames(name: str | Path, i: int, t: int, T: int,
-                 root: str | Path | None = None) -> np.ndarray:
-    """Stack ``T`` frames ending at step ``t`` as ``(T, 3, H, W)`` in [0, 1].
-
-    Steps before 0 repeat the first frame, so the returned history is always
-    exactly ``T`` frames long.
-    """
+def _stack(name: str | Path, i: int, t: int, T: int,
+           root: str | Path | None, stream: str) -> np.ndarray:
     if T < 1:
         raise ValueError(f"T must be >= 1, got {T}")
     base = dataset_dir(name, root)
@@ -122,8 +138,30 @@ def stack_frames(name: str | Path, i: int, t: int, T: int,
     t = int(t)
     if not 0 <= t < steps:
         raise IndexError(f"t={t} outside episode {i} with {steps} steps")
-    fmt = index["frame_format"]
-    paths = [base / "img" / f"ep_{int(i):04d}_{max(0, t - T + 1 + j):04d}.{fmt}"
+    block = camera_block(index, stream)
+    fmt = block.get("frame_format", index["frame_format"])
+    # Steps before 0 repeat the first frame, so the history is always T long.
+    paths = [base / block["dir"] / f"ep_{int(i):04d}_{max(0, t - T + 1 + j):04d}.{fmt}"
              for j in range(T)]
     frames = np.stack([_read_rgb(path) for path in paths]).astype(np.float32)
     return np.transpose(frames, (0, 3, 1, 2))
+
+
+def stack_frames(name: str | Path, i: int, t: int, T: int,
+                 root: str | Path | None = None) -> np.ndarray:
+    """Near stream: stack ``T`` frames ending at step ``t`` as ``(T, 3, H, W)``.
+
+    ``H, W`` are the near camera size (192, 256) and values are in [0, 1].
+    Steps before 0 repeat the first frame, so the returned history is always
+    exactly ``T`` frames long.
+    """
+    return _stack(name, i, t, T, root, "near")
+
+
+def stack_frames_far(name: str | Path, i: int, t: int, T: int,
+                     root: str | Path | None = None) -> np.ndarray:
+    """Far stream: stack ``T`` cropped band frames as ``(T, 3, 640, 1920)`` in [0, 1].
+
+    The band is the ``VAFarCam`` 1080p render cropped to ``index["far"]["crop_rows"]``.
+    """
+    return _stack(name, i, t, T, root, "far")

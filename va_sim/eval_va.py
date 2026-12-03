@@ -174,6 +174,56 @@ class VACam:
         self.renderer.close()
 
 
+class FarCam:
+    """VAFarCam: 1080p render of the same viewpoint, cropped to the ball band.
+
+    The ball is 8-29 px in this stream from 20 m to 5 m, so the evaluator can
+    hand the policy the early trajectory the 192x256 near stream misses.  The
+    band is max-pooled by ``pool`` (the model's stem factor) to keep the ring at
+    0.23 MB/frame instead of 3.7 MB.
+    """
+
+    CROP = (200, 840)
+
+    def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4):
+        import mujoco
+        from unilab.visualization.playback_state import PhysicsStateApplier
+
+        self.raw_h, self.raw_w = int(height), int(width)
+        self.pool = int(pool)
+        self.crop = self.CROP
+        spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
+        spec.visual.global_.offwidth = self.raw_w
+        spec.visual.global_.offheight = self.raw_h
+        cam = spec.body("base").add_camera()
+        cam.name = "VAFarCam"
+        cam.pos = (0.0, -0.24, 0.52)
+        cam.fovy = 26.0
+        pitch = math.radians(10.0)
+        cam.quat = _quat_from_xyaxes((-1.0, 0.0, 0.0),
+                                    (0.0, math.sin(pitch), math.cos(pitch)))
+        self.model = spec.compile()
+        self.data = mujoco.MjData(self.model)
+        self.applier = PhysicsStateApplier(env, self.model)
+        self.renderer = mujoco.Renderer(self.model, self.raw_h, self.raw_w)
+        self.h = self.crop[1] - self.crop[0]
+        self.w = self.raw_w
+        self.ph, self.pw = self.h // self.pool, self.w // self.pool
+
+    def render(self, snapshot: np.ndarray) -> np.ndarray:
+        """Rows of ``(540, 1920, 3)`` -> pooled ``(480, 160, 3)`` uint8 per row."""
+        out = np.empty((snapshot.shape[0], self.ph, self.pw, 3), dtype=np.uint8)
+        for row in range(snapshot.shape[0]):
+            self.applier.apply(snapshot[row], self.data)
+            self.renderer.update_scene(self.data, camera="VAFarCam")
+            band = self.renderer.render()[self.crop[0]:self.crop[1]]
+            out[row] = band.reshape(self.ph, self.pool, self.pw, self.pool, 3).max(axis=(1, 3))
+        return out
+
+    def close(self) -> None:
+        self.renderer.close()
+
+
 class FrameRing:
     """Per-row rolling RGB history; the first frame of an episode fills the window."""
 
@@ -210,7 +260,7 @@ class ActionSource:
     def attach(self, env) -> None:
         pass
 
-    def act(self, env, state, active: np.ndarray, frames) -> torch.Tensor:
+    def act(self, env, state, active: np.ndarray, frames, far=None) -> torch.Tensor:
         raise NotImplementedError
 
     def after_step(self, ended: np.ndarray) -> None:
@@ -237,7 +287,7 @@ class TeacherSource(ActionSource):
         self.goal_t = np.full(n, np.inf, dtype=np.float64)
         self.goal_valid = np.zeros(n, dtype=bool)
 
-    def act(self, env, state, active, frames):
+    def act(self, env, state, active, frames, far=None):
         import catch_tasks.manager_terms as met
 
         ball, vel = met._ball(env)
@@ -277,9 +327,14 @@ class VASource(ActionSource):
 
     visual = True
 
-    def __init__(self, policy, T: int, H: int, W: int, ball_state: str = "full"):
+    def __init__(self, policy, T: int, H: int, W: int, Hf: int = 640, Wf: int = 1920,
+                 far_pool: int = 4, ball_state: str = "full"):
         self.policy = policy
         self.T, self.H, self.W = int(T), int(H), int(W)
+        self.Hf, self.Wf = int(Hf), int(Wf)
+        self.far_pool = int(far_pool)
+        self.far_h, self.far_w = self.Hf // self.far_pool, self.Wf // self.far_pool
+        self.needs_far = True
         if ball_state == "raw-zero":
             self.ball_fill = torch.zeros(12, dtype=torch.float32)
         elif ball_state == "mean":
@@ -294,14 +349,14 @@ class VASource(ActionSource):
         self.infer_s = 0.0
         self.infer_steps = 0
 
-    def act(self, env, state, active, frames):
+    def act(self, env, state, active, frames, far=None):
         obs = state.obs["obs"][:, :12].to(dtype=torch.float32)
         if self.ball_fill is not None:
             obs = obs.clone()
             obs[:, BALL_STATE_CHANNELS] = self.ball_fill[BALL_STATE_CHANNELS]
         started = time.perf_counter()
         with torch.no_grad():
-            action = self.policy(frames, obs)
+            action = self.policy(frames, far, obs)
         self.infer_s += time.perf_counter() - started
         self.infer_steps += 1
         return action.detach().to(device=env.device, dtype=torch.float32)
@@ -316,7 +371,7 @@ class RandomSource(ActionSource):
         self.T, self.H, self.W = int(T), int(H), int(W)
         self.generator = torch.Generator().manual_seed(int(seed))
 
-    def act(self, env, state, active, frames):
+    def act(self, env, state, active, frames, far=None):
         return torch.rand((env.num_envs, 3), generator=self.generator,
                           dtype=torch.float32) * 2.0 - 1.0
 
@@ -338,8 +393,13 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
         serve_of_row = attach(env)
         source.attach(env)
         ring = FrameRing(envs, source.T, source.H, source.W) if source.visual else None
+        far_ring = None
+        far_camera = None
         if source.visual:
             camera = VACam(env, source.H, source.W)
+            if getattr(source, "needs_far", False):
+                far_ring = FrameRing(envs, source.T, source.far_h, source.far_w)
+                far_camera = FarCam(env, pool=source.far_pool)
         active = np.ones(envs, dtype=bool)
         stage = None
         diag = [None] * envs
@@ -348,17 +408,23 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
         steps = 0
         while active.any() and steps < max_steps:
             frames = None
+            far_frames = None
             if ring is not None:
                 snapshot = np.asarray(env.get_physics_state_snapshot())
                 ring.push(camera.render(snapshot))
                 frames = ring.window()
+                if far_ring is not None:
+                    far_ring.push(far_camera.render(snapshot))
+                    far_frames = far_ring.window()
                 if steps == 0:
                     # the window must start as T copies of the episode's first frame
                     if not np.array_equal(ring.frames[:, 0], ring.frames[:, -1]):
                         raise RuntimeError("frame ring did not repeat the first frame")
                     stage = {"shape": list(frames.shape), "dtype": str(frames.dtype),
                              "min": float(frames.min()), "max": float(frames.max())}
-            action = source.act(env, state, active, frames)
+                    if far_frames is not None:
+                        stage["far_shape"] = list(far_frames.shape)
+            action = source.act(env, state, active, frames, far_frames)
             state = env.step(action)
             ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
             caught = env.termination_manager.get_term("caught")
@@ -391,10 +457,14 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
                 env.reset(torch.as_tensor(ids, dtype=torch.int64, device=env.device))
                 if ring is not None:
                     ring.reset(ids)
+                if far_ring is not None:
+                    far_ring.reset(ids)
             steps += 1
     finally:
         if camera is not None:
             camera.close()
+        if far_camera is not None:
+            far_camera.close()
         if env is not None:
             env.close()
         restore()
@@ -500,7 +570,8 @@ def main() -> None:
         policy, meta = load_policy(args.ckpt)
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius)
-        source = VASource(policy, T, H, W, ball_state=args.ball_state)
+        source = VASource(policy, T, H, W, Hf=int(meta.get("Hf", 640)),
+                          Wf=int(meta.get("Wf", 1920)), ball_state=args.ball_state)
         mode_name = "ckpt"
     serve = {"speed_range": list(params.speed_range), "radius": float(params.radius),
              "aim": list(params.aim)}

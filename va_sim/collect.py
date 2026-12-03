@@ -1,29 +1,33 @@
 """Collect vision-action demonstrations with the model teacher.
 
 One fresh env per batch of 8 rows (cold start: one scored serve per row), the
-teacher from ``eval/online_teacher.py`` closed the loop at 50 Hz, and a custom
-in-memory narrow camera (``VACam``, fovy 26) rendered 256x192 RGB every control
-step.  Everything follows the verified recipes in ``va_sim/API_NOTES.md``.
+teacher from ``eval/online_teacher.py`` closes the loop at 50 Hz, and two
+in-memory cameras on ``base`` render every control step from the same viewpoint
+(``pos`` (0,-0.24,0.52), forward -X, pitched 10 deg up):
+
+- ``VACam``   fovy 26, 256x192 RGB -> ``img/``            (near stream, q90)
+- ``VAFarCam`` fovy 26, 1920x1080 -> crop rows [200:840] -> ``img_far/``
+              (1920x640 band, q84).  At 1080p a 20 m ball is ~8 px, so the ball
+              is tracked from the serve onward, not just the last 0.5 s.
+
+Everything follows the verified recipes in ``va_sim/API_NOTES.md``.
 
     PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
       /home/yangg/data/miniforge3/envs/ms/bin/python va_sim/collect.py \
       --name smoke --episodes 8 --ball-stats
     PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
       /home/yangg/data/miniforge3/envs/ms/bin/python va_sim/collect.py \
-      --name train --episodes 256 --timebox 2400
-    PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
-      /home/yangg/data/miniforge3/envs/ms/bin/python va_sim/collect.py \
-      --name train_r05 --episodes 256 --serve-radius 0.5 --timebox 1500
+      --name train_r05_far --episodes 256 --serve-radius 0.5 --timebox 2400
 
-Per-episode index entries carry ``ball_visible`` ([first_step, last_step] with
->=4 yellow pixels in the stored frame) and ``serve_y`` (first-bounce y,
-measured in the engine simulation) so the model agent can sample inside the
-visible approach window.
+Per-episode index entries carry ``ball_visible``/``ball_visible_far``
+([first_step, last_step] with >=4 yellow pixels in the rendered frame),
+``bounce_step`` (first bounce, so pre-bounce approach windows can be sampled)
+and ``serve_y`` (first-bounce y, measured in the engine simulation).
 
-Output (``va_sim/data/<name>/``): ``index.json``, ``ep_XXXX.npz`` and
-``img/ep_XXXX_YYYY.jpg`` (or ``.png`` when PIL is unavailable).  The run stops
-at a batch boundary when the timebox expires and the index is flushed after
-every batch, so a partial run is always loadable.
+Output (``va_sim/data/<name>/``): ``index.json``, ``ep_XXXX.npz``,
+``img/ep_XXXX_YYYY.jpg`` (near) and ``img_far/ep_XXXX_YYYY.jpg`` (far band).
+The run stops at a batch boundary when the timebox expires and the index is
+flushed after every batch, so a partial run is always loadable.
 """
 
 from __future__ import annotations
@@ -79,6 +83,16 @@ CAM_POS = (0.0, -0.24, 0.52)
 CAM_PITCH_DEG = 10.0
 XML = REPO / "assets" / "tennis_catch_wheel" / "scene_wheel.xml"
 
+#: far stream: same viewpoint as ``VACam`` rendered at 1080p and cropped to the
+#: vertical band that holds the ball from the serve (~25 m) down to ~0.5 m.
+FAR_W, FAR_H = 1920, 1080
+FAR_FOVY = 26.0
+FAR_CROP = (200, 840)                 # rows [200, 840) -> 1920x640 band
+FAR_BAND_H = FAR_CROP[1] - FAR_CROP[0]
+NEAR_JPEG_Q = 90
+FAR_JPEG_Q = 84
+YELLOW_MIN_PIXELS = 4                 # ball-visible threshold (pixels per frame)
+
 #: published teacher model (API_NOTES §2)
 BALL_MODEL = dict(kind="component", drag_k=0.02123, cor_a=0.744, cor_b=0.0,
                   tangent_x=1.0, tangent_y=0.859)
@@ -100,32 +114,47 @@ def quat_from_xyaxes(x_axis, y_axis) -> np.ndarray:
     return quat
 
 
-def camera_spec() -> dict:
+def camera_spec(name: str = "VACam", width: int = W, height: int = H,
+                fovy: float = FOVY, crop_rows=None) -> dict:
     pitch = math.radians(CAM_PITCH_DEG)
     x_axis = (-1.0, 0.0, 0.0)
     y_axis = (0.0, math.sin(pitch), math.cos(pitch))
-    return {
-        "name": "VACam",
-        "fovy": FOVY,
+    spec = {
+        "name": name,
+        "fovy": fovy,
         "pos": list(CAM_POS),
         "quat": quat_from_xyaxes(x_axis, y_axis).tolist(),
         "quat_xyaxes": [list(x_axis), list(y_axis)],
         "parent_body": "base",
-        "width": W,
-        "height": H,
+        "render_width": int(width),
+        "render_height": int(height),
+        "width": int(width),
+        "height": int(height),
+        "crop_rows": list(crop_rows) if crop_rows is not None else None,
     }
+    if crop_rows is not None:
+        spec["height"] = int(crop_rows[1] - crop_rows[0])
+    return spec
 
 
-def build_camera_model() -> mujoco.MjModel:
-    """Scene model plus the in-memory ``VACam`` (no XML edit, follows ``base``)."""
-    spec = mujoco.MjSpec.from_file(str(XML))
+def _add_va_camera(spec: mujoco.MjSpec, name: str, fovy: float) -> None:
     cam = spec.body("base").add_camera()
-    cam.name = "VACam"
+    cam.name = name
     cam.pos = np.asarray(CAM_POS, dtype=np.float64)
-    cam.fovy = FOVY
+    cam.fovy = fovy
     cam.quat = quat_from_xyaxes((-1.0, 0.0, 0.0),
                                 (0.0, math.sin(math.radians(CAM_PITCH_DEG)),
                                  math.cos(math.radians(CAM_PITCH_DEG))))
+
+
+def build_camera_model() -> mujoco.MjModel:
+    """Scene model plus the in-memory ``VACam``/``VAFarCam`` (follow ``base``)."""
+    spec = mujoco.MjSpec.from_file(str(XML))
+    # the far camera renders at 1080p, so the offscreen EGL buffer must be that big
+    spec.visual.global_.offwidth = FAR_W
+    spec.visual.global_.offheight = FAR_H
+    _add_va_camera(spec, "VACam", FOVY)
+    _add_va_camera(spec, "VAFarCam", FAR_FOVY)
     return spec.compile()
 
 
@@ -160,39 +189,24 @@ def choose_frame_format() -> str:
     return "jpg"
 
 
-def read_frame_rgb(path: Path) -> np.ndarray:
-    try:
-        from PIL import Image
-    except ImportError:
-        import imageio.v3 as iio
-        return np.asarray(iio.imread(path))
-    with Image.open(path) as image:
-        return np.asarray(image.convert("RGB"))
+def yellow_pixels(rgb: np.ndarray) -> int:
+    """Count yellow ball pixels (R>140, G>120, B<110) in one RGB frame."""
+    mask = (rgb[..., 0] > 140) & (rgb[..., 1] > 120) & (rgb[..., 2] < 110)
+    return int(mask.sum())
 
 
-def ball_visible_window(frame_paths: list[Path]) -> list[int] | None:
-    """First/last frame with >=4 yellow ball pixels (R>140, G>120, B<110).
-
-    Simple stored-frame heuristic the model agent uses to sample training
-    windows; returns ``None`` when the ball is never visible in the episode.
-    """
-    first = last = None
-    for k, path in enumerate(frame_paths):
-        rgb = read_frame_rgb(path)
-        mask = (rgb[..., 0] > 140) & (rgb[..., 1] > 120) & (rgb[..., 2] < 110)
-        if mask.sum() >= 4:
-            if first is None:
-                first = k
-            last = k
-    return [first, last] if first is not None else None
+def visible_window(counts: list[int]) -> list[int] | None:
+    """First/last step whose rendered frame showed >=4 yellow pixels."""
+    seen = [k for k, n in enumerate(counts) if n >= YELLOW_MIN_PIXELS]
+    return [seen[0], seen[-1]] if seen else None
 
 
-def frame_writer(fmt: str):
+def frame_writer(fmt: str, quality: int = NEAR_JPEG_Q):
     if fmt == "jpg":
         from PIL import Image
 
         def write(frame: np.ndarray, path: Path) -> None:
-            Image.fromarray(frame).save(path, format="JPEG", quality=90)
+            Image.fromarray(frame).save(path, format="JPEG", quality=quality)
     else:
         import imageio.v3 as iio
 
@@ -202,67 +216,84 @@ def frame_writer(fmt: str):
     return write
 
 
-def first_bounce_xy(ball_traj: np.ndarray) -> np.ndarray | None:
-    """First bounce point (x, y) from a (T, 3) sampled ball path, or None.
+def first_bounce(ball_traj: np.ndarray) -> tuple[np.ndarray, int] | None:
+    """First bounce point (x, y) and step index from a (T, 3) sampled ball path.
 
     The serve pool solves drag-free ballistics toward its aim, so the
     prediction model's drag does not reproduce the engine landing; the bounce
     is read straight from the simulation instead (first z minimum after the
     ball descends below 1 m).
     """
-    prev = ball_traj[0]
+    prev, prev_k = ball_traj[0], 0
     descending = False
-    for pos in ball_traj[1:]:
+    for k, pos in enumerate(ball_traj[1:], start=1):
         if not descending and pos[2] < 1.0:
             descending = True
         elif descending and pos[2] - prev[2] > 0.005:
-            return prev[:2]
-        prev = pos
+            return prev[:2], prev_k
+        prev, prev_k = pos, k
     return None
 
 
 class BallPixelStats:
     """Segmentation-render diagnostics: ball screen diameter vs camera distance."""
 
-    BINS = (1.0, 1.5, 2.0, 3.0, 4.0, 5.0, math.inf)
+    BINS = (1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, math.inf)
+    TARGETS = (2.0, 5.0, 10.0, 15.0, 20.0)     # checkpoint distances [m]
+    TARGET_HALF_WIDTH = 0.4
 
-    def __init__(self, model: mujoco.MjModel, renderer: mujoco.Renderer):
+    def __init__(self, model: mujoco.MjModel, renderer: mujoco.Renderer,
+                 camera: str = "VACam"):
         self.renderer = renderer
+        self.camera = camera
         self.ball_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
-        self.cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "VACam")
-        self.samples: list[tuple[float, float]] = []
+        self.cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera)
+        # (distance [m], screen diameter [px], centre row, centre col)
+        self.samples: list[tuple[float, float, float, float]] = []
 
     def measure(self, data: mujoco.MjData) -> None:
         self.renderer.enable_segmentation_rendering()
         try:
-            self.renderer.update_scene(data, camera="VACam")
+            self.renderer.update_scene(data, camera=self.camera)
             seg = self.renderer.render()
         finally:
             self.renderer.disable_segmentation_rendering()
-        area = int((seg[:, :, 0] == self.ball_geom).sum())
-        if area:
+        ys, xs = np.nonzero(seg[:, :, 0] == self.ball_geom)
+        if ys.size:
             dist = float(np.linalg.norm(data.geom_xpos[self.ball_geom]
                                         - data.cam_xpos[self.cam_id]))
-            self.samples.append((dist, 2.0 * math.sqrt(area / math.pi)))
+            self.samples.append((dist, 2.0 * math.sqrt(ys.size / math.pi),
+                                 float(ys.mean()), float(xs.mean())))
 
     def report(self) -> None:
+        tag = f"ball-px[{self.camera}]"
         if not self.samples:
-            print("ball-px: no ball pixels measured")
+            print(f"{tag}: no ball pixels measured")
             return
         arr = np.asarray(self.samples)
-        print(f"ball-px: {len(arr)} frames with the ball in view")
+        print(f"{tag}: {len(arr)} frames with the ball in view, "
+              f"centre rows {arr[:, 2].min():.0f}..{arr[:, 2].max():.0f}")
         for lo, hi in zip(self.BINS[:-1], self.BINS[1:]):
             sel = arr[(arr[:, 0] >= lo) & (arr[:, 0] < hi)]
             if not sel.size:
                 continue
             d = sel[:, 1]
             print(f"  {lo:4.1f}-{hi:5.1f} m: n={len(d):5d} "
-                  f"median={np.median(d):5.2f}px min={d.min():5.2f} max={d.max():5.2f}")
+                  f"median={np.median(d):6.2f}px min={d.min():6.2f} max={d.max():6.2f} "
+                  f"row={np.median(sel[:, 2]):.0f}")
+        for target in self.TARGETS:
+            sel = arr[np.abs(arr[:, 0] - target) <= self.TARGET_HALF_WIDTH]
+            if sel.size:
+                d = sel[:, 1]
+                print(f"  @{target:4.0f} m: n={len(d):4d} median={np.median(d):6.2f}px "
+                      f"min={d.min():6.2f} max={d.max():6.2f} "
+                      f"row={np.median(sel[:, 2]):.0f}")
 
 
 # ---------------------------------------------------------------------- batch
 def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
-                  mj_data, renderer, out_dir: Path, args) -> list[dict]:
+                  mj_data, renderer, renderer_far, out_dir: Path,
+                  args) -> list[dict]:
     """Serve, drive and render one 8-row batch; write its episodes and images."""
     import catch_tasks.manager_terms as met
     from unilab.managers.rng import ManagerRng
@@ -296,6 +327,8 @@ def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
         actions = [[] for _ in range(ROWS)]
         dones = [[] for _ in range(ROWS)]
         ball_paths = [[] for _ in range(ROWS)]
+        near_counts = [[] for _ in range(ROWS)]
+        far_counts = [[] for _ in range(ROWS)]
         frames = [0] * ROWS
         final_caught = np.zeros(ROWS, dtype=bool)
         final_done = np.zeros(ROWS, dtype=bool)
@@ -342,14 +375,22 @@ def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
                 actions[row].append(action_np[row].astype(np.float32))
                 ball_paths[row].append(ball_np[row])
                 applier.apply(snapshot[row], mj_data)
+                ep = batch * ROWS + row
+                stamp = f"ep_{ep:04d}_{frames[row]:04d}.{args.frame_format}"
+
                 renderer.update_scene(mj_data, camera="VACam")
                 frame = renderer.render()
-                ep = batch * ROWS + row
-                args.write_frame(
-                    frame,
-                    out_dir / "img" / f"ep_{ep:04d}_{frames[row]:04d}.{args.frame_format}")
+                args.write_frame(frame, out_dir / "img" / stamp)
+                near_counts[row].append(yellow_pixels(frame))
+
+                renderer_far.update_scene(mj_data, camera="VAFarCam")
+                band = renderer_far.render()[FAR_CROP[0]:FAR_CROP[1]]
+                args.write_frame_far(band, out_dir / "img_far" / stamp)
+                far_counts[row].append(yellow_pixels(band))
+
                 if args.ball_stats is not None:
                     args.ball_stats.measure(mj_data)
+                    args.ball_stats_far.measure(mj_data)
                 frames[row] += 1
             t_render += time.perf_counter() - t0
 
@@ -387,7 +428,7 @@ def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
         state_arr = np.stack(states[row]).astype(np.float32)
         action_arr = np.stack(actions[row]).astype(np.float32)
         done_arr = np.asarray(dones[row], dtype=bool)
-        bounce = first_bounce_xy(np.asarray(ball_paths[row]))
+        bounce = first_bounce(np.asarray(ball_paths[row]))
         np.savez_compressed(
             out_dir / f"ep_{index:04d}.npz",
             state=state_arr,
@@ -400,18 +441,18 @@ def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
             batch=np.int64(batch),
             row=np.int64(row),
         )
-        paths = [out_dir / "img" / f"ep_{index:04d}_{k:04d}.{args.frame_format}"
-                 for k in range(frames[row])]
         delivered.append({
             "index": index,
             "batch": batch,
             "row": row,
             "serve_entry": entry,
-            "serve_y": float(bounce[1]) if bounce is not None else None,
+            "serve_y": float(bounce[0][1]) if bounce is not None else None,
+            "bounce_step": int(bounce[1]) if bounce is not None else None,
             "caught": bool(final_caught[row]),
             "steps": int(state_arr.shape[0]),
             "ended": bool(final_done[row]),
-            "ball_visible": ball_visible_window(paths),
+            "ball_visible": visible_window(near_counts[row]),
+            "ball_visible_far": visible_window(far_counts[row]),
             "file": f"ep_{index:04d}.npz",
         })
     caught_n = sum(e["caught"] for e in delivered)
@@ -425,15 +466,29 @@ def collect_batch(batch: int, params, cfg, override, teacher_model, mj_model,
 
 # ---------------------------------------------------------------------- index
 def write_index(out_dir: Path, cfg, args, pool_seeds: list[int]) -> None:
+    near = camera_spec("VACam", W, H, FOVY)
+    near.update(dir="img", jpeg_quality=NEAR_JPEG_Q)
+    far = camera_spec("VAFarCam", FAR_W, FAR_H, FAR_FOVY, crop_rows=FAR_CROP)
+    far.update(dir="img_far", jpeg_quality=FAR_JPEG_Q)
     index = {
         "name": args.name,
         "task": TASK,
         "task_name": cfg.training.task_name,
         "sim_backend": cfg.training.sim_backend,
-        "camera": camera_spec(),
+        "camera": near,
+        "cameras": {"near": near, "far": far},
         "T": args.frame_stack,
         "H": H,
         "W": W,
+        "far": {
+            "H": FAR_BAND_H,
+            "W": FAR_W,
+            "frame_format": args.frame_format,
+            "jpeg_quality": FAR_JPEG_Q,
+            "dir": "img_far",
+            "render": [FAR_H, FAR_W],
+            "crop_rows": list(FAR_CROP),
+        },
         "ctrl_dt": float(cfg.env.ctrl_dt),
         "fps": 1.0 / float(cfg.env.ctrl_dt),
         "state_dim": STATE_DIM,
@@ -450,7 +505,8 @@ def write_index(out_dir: Path, cfg, args, pool_seeds: list[int]) -> None:
             "rows": ROWS,
         },
         "frame_format": args.frame_format,
-        "jpeg_quality": 90 if args.frame_format == "jpg" else None,
+        "jpeg_quality": NEAR_JPEG_Q,
+        "ball_visible_rule": ">=4 yellow pixels (R>140, G>120, B<110) in the rendered frame",
         "episodes": args.indices,
     }
     tmp = out_dir / "index.json.tmp"
@@ -480,6 +536,7 @@ def main(argv=None) -> None:
     args = parse_args(argv)
     args.frame_format = choose_frame_format()
     args.write_frame = frame_writer(args.frame_format)
+    args.write_frame_far = frame_writer(args.frame_format, FAR_JPEG_Q)
     args.serve = serve_params(args.serve_radius)
     want_ball_stats = args.ball_stats
 
@@ -488,12 +545,18 @@ def main(argv=None) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     (out_dir / "img").mkdir(parents=True)
+    (out_dir / "img_far").mkdir(parents=True)
 
     cfg, params, override = make_env_config(args.serve)
     mj_model = build_camera_model()
     mj_data = mujoco.MjData(mj_model)
     renderer = mujoco.Renderer(mj_model, H, W)
-    args.ball_stats = BallPixelStats(mj_model, renderer) if want_ball_stats else None
+    renderer_far = mujoco.Renderer(mj_model, FAR_H, FAR_W)
+    if want_ball_stats:
+        args.ball_stats = BallPixelStats(mj_model, renderer, "VACam")
+        args.ball_stats_far = BallPixelStats(mj_model, renderer_far, "VAFarCam")
+    else:
+        args.ball_stats = args.ball_stats_far = None
     teacher_model = ot.BallModel(**BALL_MODEL)
 
     args.indices = []
@@ -501,7 +564,9 @@ def main(argv=None) -> None:
     started = time.monotonic()
     t_collect = 0.0
     print(f"collecting -> {out_dir}  batches={batches} rows={ROWS} "
-          f"target={args.episodes} episodes  frame={args.frame_format}")
+          f"target={args.episodes} episodes  frame={args.frame_format} "
+          f"near={W}x{H} q{NEAR_JPEG_Q} far={FAR_W}x{FAR_BAND_H} "
+          f"(render {FAR_W}x{FAR_H} crop {list(FAR_CROP)}) q{FAR_JPEG_Q}")
 
     for batch in range(batches):
         if time.monotonic() - started > args.timebox:
@@ -509,26 +574,46 @@ def main(argv=None) -> None:
             break
         t0 = time.monotonic()
         delivered = collect_batch(batch, params, cfg, override, teacher_model,
-                                  mj_model, mj_data, renderer, out_dir, args)
+                                  mj_model, mj_data, renderer, renderer_far,
+                                  out_dir, args)
         args.indices.extend(delivered)
         pool_seeds.append(POOL_SEED_BASE + batch)
         t_collect += time.monotonic() - t0
         write_index(out_dir, cfg, args, pool_seeds)
 
-    if args.ball_stats is not None:
-        args.ball_stats.report()
+    for stats in (args.ball_stats, args.ball_stats_far):
+        if stats is not None:
+            stats.report()
     renderer.close()
+    renderer_far.close()
 
     elapsed = time.monotonic() - started
     episodes = args.indices
     caught = sum(1 for e in episodes if e["caught"])
     steps = sum(e["steps"] for e in episodes)
-    size = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
+
+    def _dir_bytes(name: str) -> int:
+        return sum(p.stat().st_size for p in (out_dir / name).rglob("*") if p.is_file())
+
+    near_bytes, far_bytes = _dir_bytes("img"), _dir_bytes("img_far")
+    npz_bytes = sum(p.stat().st_size for p in out_dir.glob("ep_*.npz"))
+    for stream, key in (("near", "ball_visible"), ("far", "ball_visible_far")):
+        wins = [e[key] for e in episodes if e.get(key)]
+        if not wins:
+            print(f"visible[{stream}]: 0/{len(episodes)} episodes")
+            continue
+        first = np.mean([w[0] for w in wins])
+        last = np.mean([w[1] for w in wins])
+        print(f"visible[{stream}]: {len(wins)}/{len(episodes)} episodes "
+              f"mean_first={first:.1f} mean_last={last:.1f} "
+              f"mean_span={np.mean([w[1] - w[0] + 1 for w in wins]):.1f} steps")
     print(f"\nDONE name={args.name} episodes={len(episodes)} "
           f"caught={caught} ({100.0 * caught / max(1, len(episodes)):.1f}%)")
     print(f"steps={steps} steps/ep={(steps / max(1, len(episodes))):.1f} "
-          f"wall={elapsed:.1f}s collect={t_collect:.1f}s "
-          f"disk={size / 1e6:.1f} MB frame={args.frame_format}")
+          f"wall={elapsed:.1f}s collect={t_collect:.1f}s frame={args.frame_format}")
+    print(f"disk total={(near_bytes + far_bytes + npz_bytes) / 1e6:.1f} MB "
+          f"near={near_bytes / 1e6:.1f} MB far={far_bytes / 1e6:.1f} MB "
+          f"npz={npz_bytes / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":
