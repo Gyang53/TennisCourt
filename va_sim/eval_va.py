@@ -183,7 +183,7 @@ class FarCam:
     0.23 MB/frame instead of 3.7 MB.
     """
 
-    CROP = (200, 840)
+    CROP = (440, 1080)  # rows of the 1080p render: 25 m -> ~3 m incl. the bounce
 
     def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4):
         import mujoco
@@ -355,8 +355,9 @@ class VASource(ActionSource):
             obs = obs.clone()
             obs[:, BALL_STATE_CHANNELS] = self.ball_fill[BALL_STATE_CHANNELS]
         started = time.perf_counter()
+        dev = next(self.policy.parameters()).device
         with torch.no_grad():
-            action = self.policy(frames, far, obs)
+            action = self.policy(frames.to(dev), far.to(dev), obs.to(dev))
         self.infer_s += time.perf_counter() - started
         self.infer_steps += 1
         return action.detach().to(device=env.device, dtype=torch.float32)
@@ -500,7 +501,8 @@ def load_policy(path: Path):
         policy = weights
     else:
         sys.exit(f"--ckpt: {path} has no model state dict or module under 'model'")
-    return policy.eval(), meta
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    return policy.to(device).eval(), meta
 
 
 # ----------------------------------------------------------------- reporting

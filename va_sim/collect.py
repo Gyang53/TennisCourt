@@ -87,7 +87,10 @@ XML = REPO / "assets" / "tennis_catch_wheel" / "scene_wheel.xml"
 #: vertical band that holds the ball from the serve (~25 m) down to ~0.5 m.
 FAR_W, FAR_H = 1920, 1080
 FAR_FOVY = 26.0
-FAR_CROP = (200, 840)                 # rows [200, 840) -> 1920x640 band
+FAR_CROP = (440, 1080)                # rows [440, 1080) -> 1920x640 band: from
+                                      # 25 m down to ~3 m including the bounce
+                                      # (the [200:840) band cut the low bounce
+                                      # frames for ~20 steps)
 FAR_BAND_H = FAR_CROP[1] - FAR_CROP[0]
 NEAR_JPEG_Q = 90
 FAR_JPEG_Q = 84
