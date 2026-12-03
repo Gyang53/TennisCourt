@@ -58,6 +58,7 @@ Stateful per-env bookkeeping (ball path buffer, goal, phase, hold counter) lives
 | `gen_mjcf.py`, `gen_net.py`, `meshes/`, `*.xml` | asset generators and their committed output |
 | `docs/` | handover + reports; read `unilab-motrixsim-guide.md` first, then `HANDOVER.md` |
 | `tests/` | local-only diagnostic scripts (gitignored, not pytest) |
+| `va_sim/` | vision-action policy research: rendered-camera BC + closed-loop cold eval (`README.md` has milestone numbers) |
 
 ## Development Commands
 
