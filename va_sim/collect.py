@@ -46,12 +46,13 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(REPO), str(REPO / "eval")]
+sys.path[:0] = [str(REPO), str(REPO / "eval"), str(Path(__file__).resolve().parent)]
 
 import mujoco  # noqa: E402
 import torch  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 
+import goals as gs  # noqa: E402
 import online_teacher as ot  # noqa: E402
 import teacher_baseline as tb  # noqa: E402
 from unilab.base.env_factory import registry_env_factory  # noqa: E402
@@ -66,8 +67,11 @@ ENVELOPE = {"vmax": [4.0, 5.5, 3.0], "accel": [5.0, 8.0], "decel": [5.0, 8.0],
 SERVE_BASE = {"speed_range": [16.0, 20.0], "aim": [-5.6, 0.0]}
 
 
-def serve_params(radius: float) -> dict:
-    return {**SERVE_BASE, "radius": float(radius)}
+def serve_params(radius: float, speed_range=None) -> dict:
+    out = {**SERVE_BASE, "radius": float(radius)}
+    if speed_range is not None:
+        out["speed_range"] = [float(v) for v in speed_range]
+    return out
 
 
 CFG_SEED = 0
@@ -96,11 +100,11 @@ NEAR_JPEG_Q = 90
 FAR_JPEG_Q = 84
 YELLOW_MIN_PIXELS = 4                 # ball-visible threshold (pixels per frame)
 
-#: published teacher model (API_NOTES §2)
-BALL_MODEL = dict(kind="component", drag_k=0.02123, cor_a=0.744, cor_b=0.0,
-                  tangent_x=1.0, tangent_y=0.859)
-MID_BAND = (ot.CAGE_LOW + 0.12, ot.CAGE_HIGH - 0.12)
-SAFE = np.array([ot.ROBOT_HALF[0] - 0.35, ot.ROBOT_HALF[1] - 0.75])
+#: published teacher model (API_NOTES §2) and the deployment goal band/clamp.
+#: Owned by ``goals.py`` (the same constants the goal labels are rebuilt with).
+BALL_MODEL = gs.BALL_MODEL
+MID_BAND = gs.MID_BAND
+SAFE = gs.SAFE
 
 DATA_ROOT = Path(__file__).resolve().parent / "data"
 
@@ -524,6 +528,10 @@ def parse_args(argv=None):
     ap.add_argument("--name", default="train", help="dataset name under va_sim/data/")
     ap.add_argument("--episodes", type=int, default=256,
                     help="episode target (rounded up to whole 8-row batches)")
+    ap.add_argument("--serve-speed", type=float, nargs=2, default=None,
+                    metavar=("LO", "HI"),
+                    help="serve speed band [m/s] (default 16-20; use '12 16' for "
+                         "the development tier)")
     ap.add_argument("--serve-radius", type=float, default=1.5,
                     help="serve first-bounce radius around the aim point (m)")
     ap.add_argument("--timebox", type=float, default=2400.0,
@@ -540,7 +548,7 @@ def main(argv=None) -> None:
     args.frame_format = choose_frame_format()
     args.write_frame = frame_writer(args.frame_format)
     args.write_frame_far = frame_writer(args.frame_format, FAR_JPEG_Q)
-    args.serve = serve_params(args.serve_radius)
+    args.serve = serve_params(args.serve_radius, args.serve_speed)
     want_ball_stats = args.ball_stats
 
     batches = max(1, math.ceil(args.episodes / ROWS))

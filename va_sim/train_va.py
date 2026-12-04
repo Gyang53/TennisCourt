@@ -10,6 +10,13 @@ Near frames are decoded once into a uint8 RAM cache; far frames are decoded once
 into a uint8 cache of 4x4 max-pooled bands (160x480) so the full 1920x640 window
 never has to be materialized again -- the model's stem would only max-pool it.
 
+The same step also carries the teacher's **interception goal** -- the point the
+demo drove to -- rebuilt from the obs by ``goals.py``.  A ``goal_head`` predicts
+``(x, y, t_remaining, valid)`` and is supervised with L1 + BCE; at deployment
+the analytic ``online_teacher`` PD drives to that point (``eval_va.GoalSource``),
+so the terminal correction is model-based and not learned.  ``--init`` warm
+starts from a plain action checkpoint.
+
 The 12-d state's ball channels (6-11) are always masked (normalized to zero
 inside the model), so the checkpoint is a deployable vision policy: images and
 proprioception only, no privileged ball pose.
@@ -33,11 +40,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import dataset as ds  # noqa: E402
+import goals as gs  # noqa: E402
 from model import ARCH_DEFAULTS, VAPolicy  # noqa: E402
 
 RUNS = HERE / "runs"
 DEFAULT_T = 16
-FAR_POOL = 4  # cache and feed the far band at 1/4 resolution (model stem factor)
+FAR_POOL = 4  # default cache/feed scale of the far band (model stem factor)
 DEFAULT_VMAX = (4.0, 5.5, 3.0)  # drive envelope (fwd m/s, left m/s, yaw rad/s)
 DEFAULT_GAINS = (0.94, 0.93, 0.95)  # WheelDriveAction.gains: action -> v_max*gain
 
@@ -114,6 +122,12 @@ class EpisodeCache:
                               dtype=np.float32)
         self.action = np.empty((total, int(self.index.get("action_dim", 3))),
                                dtype=np.float32)
+        # Interception-point labels (goals.py): (x, y, t_abs) + valid, per step.
+        self.goal = np.empty((total, 3), dtype=np.float32)
+        self.goal_ok = np.empty(total, dtype=bool)
+        # Detector labels: the ball state channels of the obs (rel pos /5,
+        # vel /20) -- what a perception front-end would output.
+        self.ball = np.empty((total, 6), dtype=np.float32)
         self.ep_index: list[int] = []
         self.ep_offset: list[int] = []
         self.ep_steps: list[int] = []
@@ -141,6 +155,10 @@ class EpisodeCache:
                     self.frames[offset + k] = frame
                 self.state[offset:offset + steps] = state
                 self.action[offset:offset + steps] = action
+                goal, goal_ok = gs.from_state(state)
+                self.goal[offset:offset + steps] = goal
+                self.goal_ok[offset:offset + steps] = goal_ok
+                self.ball[offset:offset + steps] = state[:, 6:12]
                 self.ep_index.append(ep)
                 self.ep_offset.append(offset)
                 self.ep_steps.append(steps)
@@ -248,9 +266,10 @@ class EpisodeCache:
 
     # ------------------------------------------------------------- batch
     def batch(self, samples: list[tuple[int, int]]
-              ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+              ) -> tuple[torch.Tensor, ...]:
         """Near uint8 ``(B,T,3,H,W)``, far-pooled uint8 ``(B,T,3,Hf/4,Wf/4)``,
-        state ``(B,12)`` and action ``(B,3)``."""
+        state ``(B,12)``, action ``(B,3)``, goal ``(B,3)`` (x, y, t_remaining)
+        and goal validity ``(B,)``."""
         B, T = len(samples), self.T
         frame_ids = np.empty((B, T), dtype=np.int64)
         rows = np.empty(B, dtype=np.int64)
@@ -262,8 +281,12 @@ class EpisodeCache:
         # on the compute device instead of on the host.
         near = torch.from_numpy(self.frames[frame_ids])
         far = torch.from_numpy(np.asarray(self.far[frame_ids]))
+        goal = self.goal[rows].copy()
+        goal[:, 2] -= np.array([t for _, t in samples], dtype=np.float32) * np.float32(gs.DT)
         return (near, far, torch.from_numpy(self.state[rows].copy()),
-                torch.from_numpy(self.action[rows].copy()))
+                torch.from_numpy(self.action[rows].copy()),
+                torch.from_numpy(goal), torch.from_numpy(self.goal_ok[rows].copy()),
+                torch.from_numpy(self.ball[rows].copy()))
 
 
 def _span(value) -> tuple[int, int] | None:
@@ -287,16 +310,27 @@ def evaluate(model: VAPolicy, cache: EpisodeCache, samples: list[tuple[int, int]
              device: torch.device, weight: torch.Tensor, batch_size: int = 32,
              env_scale: tuple[float, float, float] = DEFAULT_VMAX,
              zero_near: bool = False, zero_far: bool = False) -> dict:
-    """Weighted MSE, per-axis MAE (normalized and env units) and correlations."""
+    """Action MSE/MAE (+ goal error in metres for a goal checkpoint)."""
     model.eval()
-    preds, targets = [], []
+    with_goal = bool(getattr(model, "goal_dim", 0))
+    scale = torch.tensor(getattr(model, "goal_scale", (5.0, 5.0, 4.0)))
+    mid = torch.tensor(getattr(model, "goal_mid", (0.0, 0.0, 0.0)))
+    preds, targets, goal_pred, goal_true, goal_ok, ball_t = [], [], [], [], [], []
     for chunk in _chunks(samples, batch_size):
-        near, far, state, target = cache.batch(chunk)
+        near, far, state, target, goal, ok, ball = cache.batch(chunk)
         if zero_near:
             near = torch.zeros_like(near)
         if zero_far:
             far = torch.zeros_like(far)
-        out = model(near.to(device), far.to(device), state.to(device))
+        if with_goal:
+            out, gpred = model(near.to(device), far.to(device), state.to(device),
+                               with_goal=True)
+            goal_pred.append(gpred.float().cpu())
+            goal_true.append(goal)
+            goal_ok.append(ok)
+            ball_t.append(ball)
+        else:
+            out = model(near.to(device), far.to(device), state.to(device))
         preds.append(out.float().cpu())
         targets.append(target)
     pred = torch.cat(preds)
@@ -312,7 +346,7 @@ def evaluate(model: VAPolicy, cache: EpisodeCache, samples: list[tuple[int, int]
             corr.append(float("nan"))
         else:
             corr.append(float(np.corrcoef(p, q)[0, 1]))
-    return {
+    out = {
         "loss": float((mse_axis * weight.cpu()).sum() / weight.sum()),
         "mse": float(mse_axis.mean()),
         "mse_axis": mse_axis.tolist(),
@@ -323,6 +357,40 @@ def evaluate(model: VAPolicy, cache: EpisodeCache, samples: list[tuple[int, int]
         if pred_np.std() > 1e-8 and target_np.std() > 1e-8 else float("nan"),
         "n": int(pred.shape[0]),
     }
+    if with_goal and getattr(model, "goal_kind", "goal") == "ball":
+        gpred = torch.cat(goal_pred)
+        ball_true = torch.cat(ball_t)
+        rel = ((gpred[:, :6] - ball_true) * torch.tensor([5.0, 5.0, 5.0, 20.0, 20.0, 20.0]))
+        out.update({
+            "ball_mae_pos": float(rel[:, :3].norm(dim=1).mean()),
+            "ball_mae_xy": float(rel[:, :2].norm(dim=1).mean()),
+            "ball_mae_vel": float(rel[:, 3:].norm(dim=1).mean()),
+            "goal_loss": float((gpred[:, :6] - ball_true).abs().mean()),
+        })
+    elif with_goal:
+        gpred = torch.cat(goal_pred)
+        gtrue = torch.cat(goal_true)
+        gok = torch.cat(goal_ok)
+        # report the point error in world metres / seconds (the numbers a catch
+        # rate actually depends on), normalizing only for the loss value
+        gpred_m = gpred[:, :3] * scale + mid
+        norm_err = ((gpred[:, :3] - (gtrue[:, :3] - mid) / scale).abs()
+                    * torch.tensor([1.0, 1.0, 0.5])).mean(1)
+        if bool(gok.any()):
+            dxy = gpred_m[gok, :2] - gtrue[gok, :2]
+            dist = dxy.norm(dim=1)
+            out.update({
+                "goal_mae_xy": float(dist.mean()),
+                "goal_err_p50": float(dist.median()),
+                "goal_err_p90": float(np.percentile(dist.numpy(), 90)),
+                "goal_mae_x": float(dxy[:, 0].abs().mean()),
+                "goal_mae_y": float(dxy[:, 1].abs().mean()),
+                "goal_mae_t": float((gpred_m[gok, 2] - gtrue[gok, 2]).abs().mean()),
+                "goal_loss": float(norm_err[gok].mean()),
+                "goal_valid_acc": float(((gpred[:, 3] > 0) == gok).float().mean()),
+                "goal_n": int(gok.sum()),
+            })
+    return out
 
 
 def _action_weight(actions: np.ndarray) -> np.ndarray:
@@ -378,7 +446,8 @@ def save_checkpoint(path: Path, model: VAPolicy, meta: dict) -> None:
 
 def make_meta(cache: EpisodeCache, T: int, state_mean: np.ndarray,
               state_std: np.ndarray, weight: np.ndarray, vmax,
-              env_scale=DEFAULT_VMAX) -> dict:
+              env_scale=DEFAULT_VMAX, mask_ball: bool = True,
+              head: str = "goal", far_pool: int = FAR_POOL) -> dict:
     return {
         "T": int(T),
         "H": int(cache.H),
@@ -392,10 +461,16 @@ def make_meta(cache: EpisodeCache, T: int, state_mean: np.ndarray,
         "action_weight": [float(v) for v in weight],
         "action_vmax": [float(v) for v in vmax],
         "action_scale": [float(v) for v in env_scale],
-        "ball_state_masked": True,
+        "ball_state_masked": bool(mask_ball),
         "ball_state_dims": [6, int(cache.state.shape[1])],
+        "goal_dim": 0 if head == "none" else (4 if head == "goal" else 6),
+        "goal_kind": head,
+        "goal_scale": ([float(v) for v in gs.GOAL_SCALE] if head == "goal"
+                       else [1.0] * 6),
+        "goal_mid": ([float(v) for v in gs.GOAL_MID] if head == "goal"
+                     else [0.0] * 6),
         "arch": {k: list(v) if isinstance(v, tuple) else v
-                 for k, v in ARCH_DEFAULTS.items()},
+                 for k, v in ARCH_DEFAULTS.items()} | {"far_stem_pool": int(far_pool)},
         "far_prepool": int(cache.far_pool),
         "data": cache.name,
     }
@@ -403,7 +478,7 @@ def make_meta(cache: EpisodeCache, T: int, state_mean: np.ndarray,
 
 def train(args: argparse.Namespace) -> dict:
     args.data = resolve_data(args)
-    cache = EpisodeCache(args.data, args.T, FAR_POOL, Path(args.out).parent)
+    cache = EpisodeCache(args.data, args.T, args.far_pool, Path(args.out).parent)
     train_eps, val_eps = cache.split(args.val_fraction, args.seed)
     train_samples = cache.samples(train_eps)
     val_samples = cache.samples(val_eps) if val_eps else []
@@ -422,17 +497,37 @@ def train(args: argparse.Namespace) -> dict:
     vmax = tuple(envelope.get("vmax", DEFAULT_VMAX))
     gains = tuple(envelope.get("gains", DEFAULT_GAINS))
     env_scale = tuple(v * g for v, g in zip(vmax, gains))
-    meta = make_meta(cache, args.T, state_mean, state_std, weight, vmax, env_scale)
+    mask_ball = args.ball_mask == "on"
+    meta = make_meta(cache, args.T, state_mean, state_std, weight, vmax, env_scale,
+                     mask_ball=mask_ball, head=args.head, far_pool=args.far_pool)
 
     device = torch.device(args.device if args.device else
                           ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(args.seed)
     model = VAPolicy(meta).to(device)
+    if args.init:
+        warm = torch.load(args.init, map_location="cpu", weights_only=False)
+        weights = warm.get("model", warm)
+        if not isinstance(weights, dict):
+            raise SystemExit(f"--init: {args.init} has no state dict")
+        missing, unexpected = model.load_state_dict(weights, strict=False)
+        print(f"[init] {args.init}  loaded={len(weights)} missing={list(missing)} "
+              f"unexpected={list(unexpected)}", flush=True)
+    if args.freeze_trunk:
+        # the head is new: Adam's step is ~lr per parameter, so a cold head needs
+        # a head-only lr (the shared trunk must stay where the action BC left it)
+        for name, param in model.named_parameters():
+            param.requires_grad_(name.startswith("goal_head"))
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f"[train] frozen trunk, head params={n_train}", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     weight_t = torch.as_tensor(weight, device=device)
+    goal_scale_t = torch.as_tensor(model.goal_scale, device=device)
+    goal_mid_t = torch.as_tensor(model.goal_mid, device=device)
+    goal_axis_w = torch.tensor([1.0, 1.0, 0.5], device=device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                  lr=args.lr, weight_decay=args.weight_decay)
     steps_per_epoch = max(1, (len(train_samples) + args.batch - 1) // args.batch)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, args.epochs * steps_per_epoch))
@@ -447,7 +542,7 @@ def train(args: argparse.Namespace) -> dict:
     print(f"[train] data={cache.name} episodes train/val={len(train_eps)}/{len(val_eps)} "
           f"windows={len(train_samples)} T={args.T} batch={args.batch} "
           f"params={n_params / 1e6:.3f}M device={device} amp={args.amp} "
-          f"ball_state=masked", flush=True)
+          f"ball_state={'masked' if mask_ball else 'visible'}", flush=True)
     print(f"[train] state_std={_fmt(state_std)} action_weight={_fmt(weight)}",
           flush=True)
     if device.type == "cuda":
@@ -468,18 +563,45 @@ def train(args: argparse.Namespace) -> dict:
         else:
             order = rng.choice(len(train_samples), size=len(train_samples),
                                replace=True, p=sample_weights / sample_weights.sum())
-        running, seen = 0.0, 0
+        running, running_goal, seen = 0.0, 0.0, 0
         t_epoch = time.perf_counter()
         for step, start in enumerate(range(0, len(order), args.batch)):
             batch_idx = order[start:start + args.batch]
-            near, far, state, target = cache.batch([train_samples[i] for i in batch_idx])
+            near, far, state, target, goal, ok, ball = cache.batch(
+                [train_samples[i] for i in batch_idx])
             near = near.to(device, non_blocking=True)
             far = far.to(device, non_blocking=True)
             state = state.to(device, non_blocking=True)
             target = target.to(device, non_blocking=True)
+            goal = goal.to(device, non_blocking=True)
+            ok = ok.to(device, non_blocking=True)
+            ball = ball.to(device, non_blocking=True)
             with autocast():
-                pred = model(near, far, state)
-                loss = ((pred - target).square() * weight_t).sum(1).mean() / weight_t.sum()
+                if args.head == "none":
+                    pred = model(near, far, state)
+                    act_loss = (((pred - target).square() * weight_t).sum(1).mean()
+                                / weight_t.sum())
+                    loss = act_loss
+                    g_loss = loss.detach() * 0.0
+                    b_loss = g_loss
+                else:
+                    pred, gpred = model(near, far, state, with_goal=True)
+                    act_loss = (((pred - target).square() * weight_t).sum(1).mean()
+                                / weight_t.sum())
+                    gpred = gpred.float()
+                if args.head == "ball":
+                    # labels are the obs ball channels, already /5 and /20
+                    b_loss = (gpred[:, :6] - ball).abs().mean()
+                    loss = (args.action_weight * act_loss
+                            + args.goal_weight * b_loss)
+                elif args.head == "goal":
+                    g_true = (goal - goal_mid_t) / goal_scale_t
+                    g_err = ((gpred[:, :3] - g_true[:, :3]).abs() * goal_axis_w).mean(1)
+                    g_loss = (g_err[ok].mean() if bool(ok.any()) else g_err.sum() * 0.0)
+                    v_loss = torch.nn.functional.binary_cross_entropy_with_logits(
+                        gpred[:, 3], ok.float())
+                    loss = (args.action_weight * act_loss
+                            + args.goal_weight * (g_loss + v_loss))
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -488,16 +610,22 @@ def train(args: argparse.Namespace) -> dict:
             scaler.update()
             scheduler.step()
             running += loss.detach().item() * len(batch_idx)
+            if args.head == "ball":
+                running_goal += float(b_loss.detach()) * len(batch_idx)
+            else:
+                running_goal += float(g_loss.detach()) * len(batch_idx)
             seen += len(batch_idx)
             if (step + 1) % args.log_every == 0:
                 print(f"[epoch {epoch:02d} step {step + 1}/{steps_per_epoch}] "
-                      f"loss={running / seen:.5f}", flush=True)
+                      f"loss={running / seen:.5f} goal={running_goal / seen:.4f}",
+                      flush=True)
             if time.perf_counter() - started > args.timebox:
                 stop = True
                 break
 
         train_loss = running / max(seen, 1)
         entry = {"epoch": epoch, "train_loss": train_loss,
+                 "train_goal": running_goal / max(seen, 1),
                  "lr": optimizer.param_groups[0]["lr"],
                  "seconds": round(time.perf_counter() - t_epoch, 1)}
         if val_samples:
@@ -505,6 +633,7 @@ def train(args: argparse.Namespace) -> dict:
                                batch_size=args.eval_batch, env_scale=env_scale)
             entry.update({k: metrics[k] for k in
                           ("loss", "mse", "mae_axis", "mae_env", "corr_axis", "corr", "n")})
+            entry["goal"] = {k: metrics[k] for k in metrics if k.startswith("goal_")}
             if val_visible:
                 entry["visible"] = evaluate(model, cache, val_visible, device,
                                             weight_t, batch_size=args.eval_batch,
@@ -513,18 +642,27 @@ def train(args: argparse.Namespace) -> dict:
                 entry["prebounce"] = evaluate(model, cache, val_prebounce, device,
                                               weight_t, batch_size=args.eval_batch,
                                               env_scale=env_scale)
-            if metrics["loss"] < best["loss"]:
-                best = {"loss": metrics["loss"], "epoch": epoch, "metrics": metrics,
+            score = metrics["loss"] + args.goal_weight * metrics.get("goal_loss", 0.0)
+            if score < best["loss"]:
+                best = {"loss": score, "epoch": epoch, "metrics": metrics,
                         "visible": entry.get("visible"),
                         "prebounce": entry.get("prebounce")}
                 if not args.no_save:
                     save_checkpoint(args.out, model, meta)
             print(f"[epoch {epoch:02d}] train_loss={train_loss:.5f} "
-                  f"val_loss={metrics['loss']:.5f} mae={_fmt(metrics['mae_axis'])} "
-                  f"corr={_fmt(metrics['corr_axis'])}"
-                  + (f" pre_mae={_fmt(entry['prebounce']['mae_axis'])}"
+                  f"val_loss={metrics['loss']:.5f} mae={_fmt(metrics['mae_axis'])}"
+                  + (f" goal_xy={metrics['goal_mae_xy']:.3f}m"
+                     f" p90={metrics['goal_err_p90']:.3f}m"
+                     f" t={metrics['goal_mae_t']:.3f}s"
+                     f" acc={metrics['goal_valid_acc']:.2f}"
+                     if "goal_mae_xy" in metrics else "")
+                  + (f" ball_xy={metrics['ball_mae_xy']:.2f}m"
+                     f" pos={metrics['ball_mae_pos']:.2f}m"
+                     f" vel={metrics['ball_mae_vel']:.2f}m/s"
+                     if "ball_mae_xy" in metrics else "")
+                  + (f" pre_xy={entry['prebounce'].get('goal_mae_xy', float('nan')):.3f}"
                      if "prebounce" in entry else "")
-                  + (f" vis_mae={_fmt(entry['visible']['mae_axis'])}"
+                  + (f" vis_xy={entry['visible'].get('goal_mae_xy', float('nan')):.3f}"
                      if "visible" in entry else "")
                   + f" ({entry['seconds']:.1f}s)", flush=True)
         else:
@@ -579,7 +717,7 @@ def train(args: argparse.Namespace) -> dict:
         "device": str(device),
         "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
         "vram_gb": round(vram, 2),
-        "ball_state_masked": True,
+        "ball_state_masked": bool(mask_ball),
         "action_weight": [float(v) for v in weight],
         "state_std": [float(v) for v in state_std],
         "best_val_epoch": best["epoch"],
@@ -640,20 +778,21 @@ def overfit(args: argparse.Namespace) -> dict:
     state_std = np.maximum(cache.state[rows].std(0), 1e-3)
     weight = np.ones(3, dtype=np.float32)
     meta = make_meta(cache, args.T, state_mean, state_std, weight, DEFAULT_VMAX,
-                     tuple(v * g for v, g in zip(DEFAULT_VMAX, DEFAULT_GAINS)))
+                     tuple(v * g for v, g in zip(DEFAULT_VMAX, DEFAULT_GAINS)),
+                     head=args.head)
 
     device = torch.device(args.device if args.device else
                           ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(args.seed)
     model = VAPolicy(meta).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                                  weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                  lr=args.lr, weight_decay=args.weight_decay)
     rng = np.random.default_rng(args.seed)
     started = time.perf_counter()
     for step in range(args.steps):
         model.train()
         idx = rng.integers(0, len(samples), size=min(args.batch, len(samples)))
-        near, far, state, target = cache.batch([samples[i] for i in idx])
+        near, far, state, target, goal, ok, ball = cache.batch([samples[i] for i in idx])
         near, far, state, target = (near.to(device), far.to(device),
                                     state.to(device), target.to(device))
         pred = model(near, far, state)
@@ -685,10 +824,31 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None,
                     help="checkpoint path (default: runs/<data>/va.pt)")
     ap.add_argument("--T", type=int, default=DEFAULT_T, help="frame history length")
+    ap.add_argument("--far-pool", type=int, default=FAR_POOL, choices=(2, 4),
+                    help="far band cache/input scale; 2 keeps twice the ball pixels "
+                         "at 10-20 m at 4x the far-encoder cost")
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--eval-batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--init", type=Path, default=None,
+                    help="warm-start checkpoint (strict=False; a plain action "
+                         "checkpoint only misses the new goal_head weights)")
+    ap.add_argument("--freeze-trunk", action="store_true",
+                    help="train only the head (fine-tune a new head on a trained trunk)")
+    ap.add_argument("--head", choices=("none", "goal", "ball"), default="none",
+                    help="none = action BC only (the default, unchanged); "
+                         "goal = also predict the interception point (x, y, t, valid); "
+                         "ball = also predict the detector output (ball rel pos /5, "
+                         "vel /20) and let predict_targets derive the point")
+    ap.add_argument("--ball-mask", choices=("on", "off"), default="on",
+                    help="on = deployable vision-only policy (ball channels 6-11 "
+                         "masked); off = the detector/state ceiling (channels kept, "
+                         "e.g. a perfect ball track from a perception front-end)")
+    ap.add_argument("--goal-weight", type=float, default=1.0,
+                    help="weight of the interception-point loss (xy + time + valid)")
+    ap.add_argument("--action-weight", type=float, default=0.3,
+                    help="weight of the action loss (keeps the fallback head usable)")
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--val-fraction", type=float, default=0.15)

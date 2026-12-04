@@ -28,7 +28,11 @@ Modes
                 position/velocity) carry: ``full``, ``raw-zero`` (raw zero, a
                 fixed offset after normalization) or ``mean`` (the training
                 mean, i.e. zero normalized ball channels).  Frames are always
-                untouched -- the vision-only ablation.
+                untouched -- the vision-only ablation.  ``--control goal``
+                (auto when the checkpoint has a ``goal_head``) replaces the
+                learned action with the teacher's own PD
+                (``online_teacher._teacher_action``) driven to the policy's
+                predicted interception point ``(x, y, t_remaining)`` every step.
 ``--random``    staging sanity for the visual path: the same camera/ring
                 pipeline drives uniform random actions (expected catch rate
                 ~0).  ``--frames/--height/--width`` set the window it stages.
@@ -63,6 +67,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "eval"))
+sys.path.insert(0, str(REPO / "va_sim"))
 RUNS = Path(__file__).resolve().parent / "runs"
 
 TASK = "tc_catch_wheel_narrow/mujoco"
@@ -80,7 +85,7 @@ BALL_STATE_CHANNELS = slice(6, 12)
 
 
 # --------------------------------------------------------------- env + config
-def build_cfg(cfg_seed: int, radius: float | None = None):
+def build_cfg(cfg_seed: int, radius: float | None = None, speed=None):
     """Compose the task cfg with the v2 serve/envelope overrides and the env override.
 
     ``radius=None`` keeps the task config's aim radius (1.5 m for this task);
@@ -94,7 +99,7 @@ def build_cfg(cfg_seed: int, radius: float | None = None):
     cfg = tb.compose_cfg(TASK)
     OmegaConf.set_struct(cfg, False)
     params = cfg.env.events.reset_catch.params
-    params.speed_range = list(SERVE["speed_range"])
+    params.speed_range = list(speed if speed is not None else SERVE["speed_range"])
     if radius is not None:
         params.radius = float(radius)
     params.aim = list(SERVE["aim"])
@@ -185,13 +190,19 @@ class FarCam:
 
     CROP = (440, 1080)  # rows of the 1080p render: 25 m -> ~3 m incl. the bounce
 
-    def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4):
+    def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4,
+                 crop=None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
         self.raw_h, self.raw_w = int(height), int(width)
         self.pool = int(pool)
-        self.crop = self.CROP
+        if crop is None:
+            # the ball band, scaled with the render height (the band is a set of
+            # view angles, so the rows scale with the resolution)
+            scale = self.raw_h / 1080.0
+            crop = (int(round(self.CROP[0] * scale)), self.raw_h)
+        self.crop = (int(crop[0]), int(crop[1]))
         spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
         spec.visual.global_.offwidth = self.raw_w
         spec.visual.global_.offheight = self.raw_h
@@ -224,6 +235,55 @@ class FarCam:
         self.renderer.close()
 
 
+class StereoCam:
+    """Two 1080p cameras 0.6 m apart on the base front edge (``va_sim/detect.py``).
+
+    Parallel optical axes, so the pair is rectified: the disparity is the
+    horizontal image shift and the depth is ``f * B / disparity``.  Only the
+    ball band (rows ``detect.CROP``) is kept, which is all the detector reads.
+    """
+
+    def __init__(self, env):
+        import mujoco
+        from unilab.visualization.playback_state import PhysicsStateApplier
+
+        import detect as det
+
+        self.det = det
+        self.band = det.CROP
+        self.h = int(det.CROP[1] - det.CROP[0])
+        self.w = int(det.W)
+        spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
+        spec.visual.global_.offwidth = det.W
+        spec.visual.global_.offheight = det.H
+        for name, lateral in (("StereoL", +det.BASE_LATERAL), ("StereoR", -det.BASE_LATERAL)):
+            cam = spec.body("base").add_camera()
+            cam.name = name
+            cam.pos = (float(lateral), det.CAM_XY[0], det.CAM_XY[1])
+            cam.fovy = det.FOVY
+            cam.quat = _quat_from_xyaxes(tuple(det.X_CAM), tuple(det.Y_CAM))
+        self.model = spec.compile()
+        self.data = mujoco.MjData(self.model)
+        self.applier = PhysicsStateApplier(env, self.model)
+        self.renderer = mujoco.Renderer(self.model, det.H, det.W)
+
+    def render(self, snapshot: np.ndarray):
+        """``(n, 1+nq+nv)`` -> two ``(n, band_h, W, 3)`` uint8 bands."""
+        n = snapshot.shape[0]
+        left = np.empty((n, self.h, self.w, 3), dtype=np.uint8)
+        right = np.empty_like(left)
+        for row in range(n):
+            self.applier.apply(snapshot[row], self.data)
+            self.renderer.update_scene(self.data, camera="StereoL")
+            left[row] = self.renderer.render()[self.band[0]:self.band[1]]
+            self.renderer.update_scene(self.data, camera="StereoR")
+            right[row] = self.renderer.render()[self.band[0]:self.band[1]]
+        return left, right
+
+    def close(self) -> None:
+        self.renderer.close()
+
+
 class FrameRing:
     """Per-row rolling RGB history; the first frame of an episode fills the window."""
 
@@ -251,6 +311,22 @@ class FrameRing:
 
 
 # ------------------------------------------------------------ action sources
+def drive_target(env, act_cfg, age, tgt, tgt_t, row_valid):
+    """One ``online_teacher`` PD step towards a per-row target point.
+
+    ``tgt`` is world ``(x, y)``, ``tgt_t`` the absolute crossing time minus
+    ``ARRIVE_LEAD`` (the teacher's convention), ``row_valid`` the per-row
+    enable.  Shared by the predictor teacher and the learned goal head so both
+    are steered by exactly the same controller.
+    """
+    import catch_tasks.manager_terms as met
+    import online_teacher as ot
+
+    _ball, vel = met._ball(env)
+    pos, quat, lin = met._robot(env)
+    return ot._teacher_action(pos, quat, lin, vel, tgt, tgt_t, row_valid, age, act_cfg)
+
+
 class ActionSource:
     """One control step's actions; visual sources also declare their frame window."""
 
@@ -287,11 +363,10 @@ class TeacherSource(ActionSource):
         self.goal_t = np.full(n, np.inf, dtype=np.float64)
         self.goal_valid = np.zeros(n, dtype=bool)
 
-    def act(self, env, state, active, frames, far=None):
+    def act(self, env, state, active, frames, far=None, stereo=None):
         import catch_tasks.manager_terms as met
 
         ball, vel = met._ball(env)
-        pos, quat, lin = met._robot(env)
         pred, ok = self.ot.predict_targets(
             ball.detach().cpu().numpy().astype(np.float64),
             vel.detach().cpu().numpy().astype(np.float64),
@@ -307,8 +382,7 @@ class TeacherSource(ActionSource):
             dtype=torch.float32, device=env.device)
         row_valid = torch.as_tensor(self.goal_valid & active, dtype=torch.bool,
                                     device=env.device)
-        return self.ot._teacher_action(pos, quat, lin, vel, tgt, tgt_t, row_valid,
-                                       self.age, self.act_cfg)
+        return drive_target(env, self.act_cfg, self.age, tgt, tgt_t, row_valid)
 
     def after_step(self, ended) -> None:
         self.age += self.ot.DT
@@ -349,7 +423,7 @@ class VASource(ActionSource):
         self.infer_s = 0.0
         self.infer_steps = 0
 
-    def act(self, env, state, active, frames, far=None):
+    def act(self, env, state, active, frames, far=None, stereo=None):
         obs = state.obs["obs"][:, :12].to(dtype=torch.float32)
         if self.ball_fill is not None:
             obs = obs.clone()
@@ -363,6 +437,301 @@ class VASource(ActionSource):
         return action.detach().to(device=env.device, dtype=torch.float32)
 
 
+class GoalSource(VASource):
+    """VA goal head + the analytic PD: the policy proposes the interception point.
+
+    ``policy(..., with_goal=True)`` predicts ``(x, y, t_remaining, valid)``; the
+    teacher's own controller (``drive_target``) turns that point into wheel
+    commands every step.  The terminal correction is therefore the model-based
+    PD on a *re-aimed* setpoint, not a learned action -- the fix for "arrives at
+    the point and stops".  The predicted point is latched once valid (like the
+    predictor teacher) so a momentary dropout cannot zero the drive.
+    """
+
+    def __init__(self, policy, act_cfg, T: int, H: int, W: int, Hf: int = 640,
+                 Wf: int = 1920, far_pool: int = 4, ball_state: str = "full"):
+        if not int(getattr(policy, "goal_dim", 0)):
+            raise ValueError("GoalSource needs a checkpoint with a goal head")
+        super().__init__(policy, T, H, W, Hf=Hf, Wf=Wf, far_pool=far_pool,
+                         ball_state=ball_state)
+        import online_teacher as ot
+
+        self.ot = ot
+        self.act_cfg = act_cfg
+        self.goal_scale = np.asarray(getattr(policy, "goal_scale", (5.0, 5.0, 4.0)),
+                                     dtype=np.float64)
+        self.goal_mid = np.asarray(getattr(policy, "goal_mid", (0.0, 0.0, 0.0)),
+                                   dtype=np.float64)
+
+    def attach(self, env) -> None:
+        n = env.num_envs
+        self.age = np.zeros(n, dtype=np.float64)
+        self.goal = np.zeros((n, 2), dtype=np.float64)
+        self.goal_t = np.full(n, np.inf, dtype=np.float64)
+        self.goal_valid = np.zeros(n, dtype=bool)
+
+    def act(self, env, state, active, frames, far=None, stereo=None):
+        obs = state.obs["obs"][:, :12].to(dtype=torch.float32)
+        if self.ball_fill is not None:
+            obs = obs.clone()
+            obs[:, BALL_STATE_CHANNELS] = self.ball_fill[BALL_STATE_CHANNELS]
+        started = time.perf_counter()
+        dev = next(self.policy.parameters()).device
+        with torch.no_grad():
+            _action, goal = self.policy(frames.to(dev), far.to(dev), obs.to(dev),
+                                        with_goal=True)
+        self.infer_s += time.perf_counter() - started
+        self.infer_steps += 1
+        g = goal.detach().float().cpu().numpy()
+        xy = g[:, :2] * self.goal_scale[:2] + self.goal_mid[:2]
+        t_rem = g[:, 2] * self.goal_scale[2]
+        upd = (g[:, 3] > 0.0) & active
+        self.goal[upd] = xy[upd]
+        self.goal_t[upd] = self.age[upd] + t_rem[upd]
+        self.goal_valid |= upd
+        tgt = torch.as_tensor(np.nan_to_num(self.goal, nan=0.0), dtype=torch.float32,
+                              device=env.device)
+        tgt_t = torch.as_tensor(
+            np.nan_to_num(self.goal_t - self.ot.ARRIVE_LEAD, nan=1e6, posinf=1e6),
+            dtype=torch.float32, device=env.device)
+        row_valid = torch.as_tensor(self.goal_valid & active, dtype=torch.bool,
+                                    device=env.device)
+        return drive_target(env, self.act_cfg, self.age, tgt, tgt_t, row_valid)
+
+    def after_step(self, ended) -> None:
+        self.age += self.ot.DT
+        self.age[ended] = 0.0
+        # rows are reused in the live viewer; a new serve starts unlatched
+        self.goal_valid[ended] = False
+
+
+class BallSource(GoalSource):
+    """VA detector head + ``predict_targets`` + PD: the net outputs the ball track.
+
+    The head predicts the obs ball channels (world-frame ``ball - robot`` / 5
+    and ``ball_vel`` / 20), i.e. exactly what a detector + tracker would give.
+    From those six numbers the predictor teacher derives the interception point
+    every step and ``drive_target`` steers to it -- the same control path as the
+    teacher, with the perception learned instead of read from the sim.
+    """
+
+    def __init__(self, policy, act_cfg, T: int, H: int, W: int, Hf: int = 640,
+                 Wf: int = 1920, far_pool: int = 4, ball_state: str = "full"):
+        super().__init__(policy, act_cfg, T, H, W, Hf=Hf, Wf=Wf, far_pool=far_pool,
+                         ball_state=ball_state)
+        import goals as gs
+
+        self.flight = gs.ball_model()
+        self.band = gs.MID_BAND
+        self.safe = gs.SAFE
+        self.base_z = gs.BASE_Z
+        self.home = gs.HOME
+
+    def act(self, env, state, active, frames, far=None, stereo=None):
+        obs = state.obs["obs"][:, :12].to(dtype=torch.float32)
+        if self.ball_fill is not None:
+            obs = obs.clone()
+            obs[:, BALL_STATE_CHANNELS] = self.ball_fill[BALL_STATE_CHANNELS]
+        started = time.perf_counter()
+        dev = next(self.policy.parameters()).device
+        with torch.no_grad():
+            _action, pred = self.policy(frames.to(dev), far.to(dev), obs.to(dev),
+                                        with_goal=True)
+        self.infer_s += time.perf_counter() - started
+        self.infer_steps += 1
+        g = pred.detach().float().cpu().numpy()
+        obs_np = obs.detach().cpu().numpy()
+        robot = np.empty((obs_np.shape[0], 3), dtype=np.float64)
+        robot[:, :2] = self.home + 5.0 * obs_np[:, 0:2]
+        robot[:, 2] = self.base_z
+        ball = robot + 5.0 * g[:, :3]
+        ball_vel = 20.0 * g[:, 3:6]
+        targets, ok = self.ot.predict_targets(ball, ball_vel, self.age,
+                                              self.flight, band=self.band)
+        update = ok & active
+        self.goal[update] = np.clip(targets[update, :2], -self.safe, self.safe)
+        self.goal_t[update] = targets[update, 2]
+        self.goal_valid[update] = True
+        tgt = torch.as_tensor(np.nan_to_num(self.goal, nan=0.0), dtype=torch.float32,
+                              device=env.device)
+        tgt_t = torch.as_tensor(
+            np.nan_to_num(self.goal_t - self.ot.ARRIVE_LEAD, nan=1e6, posinf=1e6),
+            dtype=torch.float32, device=env.device)
+        row_valid = torch.as_tensor(self.goal_valid & active, dtype=torch.bool,
+                                    device=env.device)
+        return drive_target(env, self.act_cfg, self.age, tgt, tgt_t, row_valid)
+
+
+class VRLSource(ActionSource):
+    """A ``train_vrl`` PPO checkpoint: frames + proprio -> deterministic action."""
+
+    visual = True
+
+    def __init__(self, policy, T: int, H: int, W: int, stem: int = 4):
+        from train_vrl import prepool
+
+        self.prepool = prepool
+        self.policy = policy
+        self.kind = str(getattr(policy, "obs", "pixels"))
+        self.visual = self.kind == "pixels"      # frame ring only for camera obs
+        self.T, self.H, self.W = int(T), int(H), int(W)
+        self.stem = int(stem)
+        self.meta = dict(getattr(policy, "_meta", {}))
+        self.use_far = bool(getattr(policy, "far", False))
+        self.far_cam = None
+        self.infer_s = 0.0
+        self.infer_steps = 0
+
+    def attach(self, env) -> None:
+        if not self.use_far:
+            return
+        meta = self.meta
+        self.far_cam = FarCam(env, height=int(meta["far_render"][0]),
+                              width=int(meta["far_render"][1]), pool=1,
+                              crop=meta["far_crop"])
+        self.far_pool2 = int(meta.get("far_pool2", 2))
+
+    def act(self, env, state, active, frames, far=None, stereo=None):
+        started = time.perf_counter()
+        dev = next(self.policy.parameters()).device
+        if self.kind == "pixels":
+            obs = self.prepool(frames.to(dev), self.stem)
+        else:
+            obs = state.obs["obs"][:, 6:12].to(dev, torch.float32)
+        far_t = None
+        if self.far_cam is not None:
+            band = self.far_cam.render(np.asarray(env.get_physics_state_snapshot()))
+            if self.far_pool2 > 1:
+                n, h, w, c = band.shape
+                band = band.reshape(n, h // self.far_pool2, self.far_pool2,
+                                    w // self.far_pool2, self.far_pool2, c).max(axis=(2, 4))
+            far_t = torch.from_numpy(np.ascontiguousarray(band.transpose(0, 3, 1, 2)))
+            far_t = far_t.to(dev).float().div_(255.0)
+        prop = state.obs["obs"][:, :12].to(dev, torch.float32)
+        with torch.no_grad():
+            action = self.policy.act(obs, prop, far_t, deterministic=True)
+        self.infer_s += time.perf_counter() - started
+        self.infer_steps += 1
+        return action.to(device=env.device, dtype=torch.float32)
+
+
+class StereoSource(ActionSource):
+    """Colour stereo detector -> 3D ball track -> ``predict_targets`` -> teacher PD.
+
+    The deployment path: no learned policy and no privileged ball state.  Each
+    control step renders the two 1080p views, finds the ball in each (yellow
+    threshold + intensity-weighted centroid), triangulates the pair with the
+    0.6 m baseline into a world point, filters it (``detect.BallTracker``), and
+    re-predicts the interception point exactly like the teacher does.  Estimated
+    vs true ball position is recorded for the report (diagnostics only).
+    """
+
+    needs_stereo = True
+    T = H = W = None
+
+    def __init__(self, act_cfg, max_depth: float = 30.0):
+        import detect as det
+        import goals as gs
+
+        self.det = det
+        self.gs = gs
+        self.act_cfg = act_cfg
+        self.flight = gs.ball_model()
+        self.band = gs.MID_BAND
+        self.safe = gs.SAFE
+        self.max_depth = float(max_depth)
+        self.trackers = None
+        self.err = []
+        self.seen = 0
+        self.missed = 0
+
+    def attach(self, env) -> None:
+        n = env.num_envs
+        self.age = np.zeros(n, dtype=np.float64)
+        self.goal = np.zeros((n, 2), dtype=np.float64)
+        self.goal_t = np.full(n, np.inf, dtype=np.float64)
+        self.goal_valid = np.zeros(n, dtype=bool)
+        self.trackers = [self.det.BallTracker(flight=self.flight) for _ in range(n)]
+        # frame interval of the tracker: the env's control period here; a real
+        # 60 FPS camera just calls act() 1.2x per control step with dt=1/60
+        try:
+            self.dt = float(env.cfg.ctrl_dt)
+        except AttributeError:
+            self.dt = 0.02
+
+    def act(self, env, state, active, frames, far=None, stereo=None):
+        import catch_tasks.manager_terms as met
+        import online_teacher as ot
+
+        left, right = stereo
+        obs = state.obs["obs"][:, :12].detach().cpu().numpy()
+        yaw = np.arctan2(obs[:, 4], obs[:, 5])
+        robot_xy = self.gs.HOME + 5.0 * obs[:, 0:2]
+        true_ball, _ = met._ball(env)
+        true_np = true_ball.detach().cpu().numpy()
+        for row in range(left.shape[0]):
+            if not active[row]:
+                continue
+            d_l = self.det.blob(left[row])
+            d_r = self.det.blob(right[row])
+            tracker = self.trackers[row]
+            tracker.predict(self.age[row])
+            tri = (self.det.triangulate((d_l, d_r), robot_xy[row], yaw[row])
+                   if d_l is not None and d_r is not None else None)
+            if tri is not None and tri[1] < self.max_depth:
+                p, depth, R_wc = tri
+                if tracker.pos is None:
+                    tracker.reset(p, np.zeros(3), self.age[row], pos_var=0.3,
+                                  vel_var=25.0)
+                else:
+                    tracker.update(p, self.det.measurement_cov(depth, R_wc))
+                self.seen += 1
+                if tracker.pos is not None:
+                    err = float(np.linalg.norm(tracker.pos - true_np[row]))
+                    self.err.append((float(depth), err))
+            else:
+                self.missed += 1
+            if tracker.pos is None:
+                continue
+            targets, ok = ot.predict_targets(tracker.pos[None], tracker.vel[None],
+                                             self.age[row:row + 1], self.flight,
+                                             band=self.band)
+            if not ok[0]:
+                continue
+            self.goal[row] = np.clip(targets[0, :2], -self.safe, self.safe)
+            self.goal_t[row] = targets[0, 2]
+            self.goal_valid[row] = True
+        tgt = torch.as_tensor(np.nan_to_num(self.goal, nan=0.0), dtype=torch.float32,
+                              device=env.device)
+        tgt_t = torch.as_tensor(
+            np.nan_to_num(self.goal_t - ot.ARRIVE_LEAD, nan=1e6, posinf=1e6),
+            dtype=torch.float32, device=env.device)
+        row_valid = torch.as_tensor(self.goal_valid & active, dtype=torch.bool,
+                                    device=env.device)
+        return drive_target(env, self.act_cfg, self.age, tgt, tgt_t, row_valid)
+
+    def after_step(self, ended) -> None:
+        self.age[ended] = 0.0
+        self.age += self.dt
+        for row in np.flatnonzero(ended):
+            self.trackers[row] = self.det.BallTracker(flight=self.flight)
+            self.goal_valid[row] = False
+
+    def summary(self) -> dict:
+        if not self.err:
+            return {"seen": self.seen, "missed": self.missed}
+        rows = np.array(self.err)
+        d, e = rows[:, 0], rows[:, 1]
+        out = {"seen": self.seen, "missed": self.missed,
+               "err_median": float(np.median(e)), "err_p90": float(np.percentile(e, 90))}
+        for lo, hi in ((0, 8), (8, 15), (15, 30)):
+            m = (d >= lo) & (d < hi)
+            if m.sum() >= 5:
+                out[f"err_{lo}-{hi}m"] = float(np.median(e[m]))
+                out[f"n_{lo}-{hi}m"] = int(m.sum())
+        return out
+
+
 class RandomSource(ActionSource):
     """Uniform random actions for the visual-path staging check."""
 
@@ -372,7 +741,7 @@ class RandomSource(ActionSource):
         self.T, self.H, self.W = int(T), int(H), int(W)
         self.generator = torch.Generator().manual_seed(int(seed))
 
-    def act(self, env, state, active, frames, far=None):
+    def act(self, env, state, active, frames, far=None, stereo=None):
         return torch.rand((env.num_envs, 3), generator=self.generator,
                           dtype=torch.float32) * 2.0 - 1.0
 
@@ -393,9 +762,13 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
         env, state = make_env(cfg, override, envs)
         serve_of_row = attach(env)
         source.attach(env)
-        ring = FrameRing(envs, source.T, source.H, source.W) if source.visual else None
+        ring = (FrameRing(envs, source.T, source.H, source.W)
+                if source.visual and source.T else None)
         far_ring = None
         far_camera = None
+        stereo_cam = None
+        if getattr(source, "needs_stereo", False):
+            stereo_cam = StereoCam(env)
         if source.visual:
             camera = VACam(env, source.H, source.W)
             if getattr(source, "needs_far", False):
@@ -410,6 +783,9 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
         while active.any() and steps < max_steps:
             frames = None
             far_frames = None
+            stereo = None
+            if stereo_cam is not None:
+                stereo = stereo_cam.render(np.asarray(env.get_physics_state_snapshot()))
             if ring is not None:
                 snapshot = np.asarray(env.get_physics_state_snapshot())
                 ring.push(camera.render(snapshot))
@@ -425,7 +801,7 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
                              "min": float(frames.min()), "max": float(frames.max())}
                     if far_frames is not None:
                         stage["far_shape"] = list(far_frames.shape)
-            action = source.act(env, state, active, frames, far_frames)
+            action = source.act(env, state, active, frames, far_frames, stereo)
             state = env.step(action)
             ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
             caught = env.termination_manager.get_term("caught")
@@ -462,6 +838,8 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
                     far_ring.reset(ids)
             steps += 1
     finally:
+        if stereo_cam is not None:
+            stereo_cam.close()
         if camera is not None:
             camera.close()
         if far_camera is not None:
@@ -532,6 +910,11 @@ def main() -> None:
     mode.add_argument("--teacher", action="store_true",
                       help="model-based teacher on this harness (sanity mode)")
     mode.add_argument("--ckpt", type=Path, help="VAPolicy checkpoint path")
+    mode.add_argument("--vrl", type=Path, default=None,
+                      help="train_vrl PPO checkpoint (visual RL, deterministic)")
+    mode.add_argument("--stereo", action="store_true",
+                      help="colour-stereo detector + ball track + teacher PD "
+                           "(no learned policy, no privileged state)")
     mode.add_argument("--random", action="store_true",
                       help="uniform random actions through the visual pipeline")
     ap.add_argument("--envs", type=int, default=8, help="rows per batch (one serve each)")
@@ -541,9 +924,19 @@ def main() -> None:
     ap.add_argument("--cfg-seed", type=int, default=0, help="fixed env cfg seed")
     ap.add_argument("--radius", type=float, default=None,
                     help="serve aim radius [m]; default: the task config value (1.5)")
+    ap.add_argument("--serve-speed", type=float, nargs=2, default=None,
+                    metavar=("LO", "HI"),
+                    help="serve speed band [m/s] (default 16-20; match the tier a "
+                         "policy was trained on, e.g. '12 16')")
     ap.add_argument("--ball-state", choices=("full", "raw-zero", "mean"), default="full",
                     help="--ckpt only: what state channels 6-11 (ball relative pos/vel) "
                          "carry; frames are always untouched (vision-only ablation)")
+    ap.add_argument("--control", choices=("auto", "action", "goal", "ball"),
+                    default="auto",
+                    help="--ckpt only: drive with the learned action head, or with the "
+                         "teacher PD on the policy's predicted interception point "
+                         "(goal) / on the point derived from its predicted ball state "
+                         "(ball); auto follows the checkpoint's goal_kind")
     ap.add_argument("--max-steps", type=int, default=400, help="control steps per batch")
     ap.add_argument("--frames", type=int, default=DEFAULT_T,
                     help="T for --random (a checkpoint's meta owns it otherwise)")
@@ -557,23 +950,67 @@ def main() -> None:
     started = time.perf_counter()
     if args.ball_state != "full" and not args.ckpt:
         sys.exit("--ball-state applies to --ckpt only (the teacher is state-based).")
+    if args.control != "auto" and not args.ckpt:
+        sys.exit("--control applies to --ckpt only (the teacher always drives by PD).")
+    control = None
     if args.teacher:
         label = args.label or "teacher"
-        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius)
+        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
+                                                   args.serve_speed)
         source = TeacherSource(act_cfg)
         mode_name = "teacher"
+    elif args.vrl is not None:
+        label = args.label or "vrl"
+        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
+                                                   args.serve_speed)
+        sys.path.insert(0, str(REPO / "va_sim"))
+        from train_vrl import VRLPolicy
+
+        ck = torch.load(args.vrl, map_location="cpu", weights_only=False)
+        meta = ck["meta"]
+        policy = VRLPolicy(meta)
+        policy.load_state_dict(ck["model"])
+        policy.eval().to("cuda" if torch.cuda.is_available() else "cpu")
+        source = VRLSource(policy, int(meta["T"]), int(meta["H"]), int(meta["W"]),
+                           int(meta.get("stem", 4)))
+        mode_name = "vrl"
+    elif args.stereo:
+        label = args.label or "stereo"
+        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
+                                                   args.serve_speed)
+        source = StereoSource(act_cfg)
+        mode_name = "stereo"
     elif args.random:
         label = args.label or "random"
-        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius)
+        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
+                                                   args.serve_speed)
         source = RandomSource(args.frames, args.height, args.width, args.pool_seed)
         mode_name = "random"
     else:
         label = args.label or args.ckpt.stem
         policy, meta = load_policy(args.ckpt)
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
-        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius)
-        source = VASource(policy, T, H, W, Hf=int(meta.get("Hf", 640)),
-                          Wf=int(meta.get("Wf", 1920)), ball_state=args.ball_state)
+        cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
+                                                   args.serve_speed)
+        control = args.control
+        if control == "auto":
+            control = (str(meta.get("goal_kind", "goal"))
+                       if int(meta.get("goal_dim", 0)) else "action")
+        if control == "ball":
+            source = BallSource(policy, act_cfg, T, H, W, Hf=int(meta.get("Hf", 640)),
+                                Wf=int(meta.get("Wf", 1920)),
+                                far_pool=int(meta.get("far_prepool", 4)),
+                                ball_state=args.ball_state)
+        elif control == "goal":
+            source = GoalSource(policy, act_cfg, T, H, W, Hf=int(meta.get("Hf", 640)),
+                                Wf=int(meta.get("Wf", 1920)),
+                                far_pool=int(meta.get("far_prepool", 4)),
+                                ball_state=args.ball_state)
+        else:
+            source = VASource(policy, T, H, W, Hf=int(meta.get("Hf", 640)),
+                              Wf=int(meta.get("Wf", 1920)),
+                              far_pool=int(meta.get("far_prepool", 4)),
+                              ball_state=args.ball_state)
         mode_name = "ckpt"
     serve = {"speed_range": list(params.speed_range), "radius": float(params.radius),
              "aim": list(params.aim)}
@@ -583,8 +1020,12 @@ def main() -> None:
           f"cfg_seed={args.cfg_seed}  pool_seed={args.pool_seed}..{args.pool_seed + args.batches - 1}")
     print(f"serve speed {serve['speed_range']} m/s  radius {serve['radius']}  aim {serve['aim']}  "
           f"action vmax {ENVELOPE['vmax']} accel {ENVELOPE['accel']}")
+    if mode_name == "stereo":
+        print(f"stereo detector: two {1920}x{1080} views, baseline "
+              f"{2*0.30:.2f} m, band rows {440}..{1080}, colour threshold")
     if source.visual:
         print(f"camera VACam fovy 26  frames T={source.T} {source.H}x{source.W} (HxW)" +
+              ("" if control in (None, "action") else f"  control={control}") +
               ("" if args.ball_state == "full" else
                f"  state ball channels 6-11 = {args.ball_state}"))
 
@@ -656,6 +1097,7 @@ def main() -> None:
         "serve": serve,
         "action_envelope": ENVELOPE,
         "state_ball_channels": args.ball_state,
+        "control": control,
         "decided": decided,
         "caught": caught,
         "catch_rate": caught / max(decided, 1),
@@ -677,6 +1119,9 @@ def main() -> None:
         payload["width"] = source.W
     if stage is not None:
         payload["stage"] = stage
+    if mode_name == "stereo":
+        payload["stereo"] = source.summary()
+        print(f"  detector {source.summary()}")
     RUNS.mkdir(parents=True, exist_ok=True)
     out = RUNS / f"eval_{label}.json"
     out.write_text(json.dumps(payload, indent=2))

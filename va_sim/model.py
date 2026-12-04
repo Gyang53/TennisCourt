@@ -171,6 +171,13 @@ class VAPolicy(nn.Module):
         self.Wf = int(meta.get("Wf", 1920))
         self.state_dim = int(meta.get("state_dim", 12))
         self.action_dim = int(meta.get("action_dim", 3))
+        # Interception-point head: ``(x, y, t_remaining, valid_logit)`` in the
+        # normalized units below.  ``0`` = a plain action checkpoint.
+        self.goal_dim = int(meta.get("goal_dim", 0))
+        # "goal": (x, y, t_remaining, valid); "ball": ball rel pos /5, vel /20.
+        self.goal_kind = str(meta.get("goal_kind", "goal"))
+        self.goal_scale = tuple(float(v) for v in meta.get("goal_scale", (5.0, 5.0, 4.0)))
+        self.goal_mid = tuple(float(v) for v in meta.get("goal_mid", (0.0, 0.0, 0.0)))
         self.ball_state_masked = bool(meta.get("ball_state_masked", False))
         dims = meta.get("ball_state_dims", (6, self.state_dim))
         dims = tuple(int(v) for v in dims)
@@ -210,6 +217,12 @@ class VAPolicy(nn.Module):
             nn.Linear(arch["head_hidden"], self.action_dim),
             nn.Tanh(),
         )
+        if self.goal_dim:
+            self.goal_head = nn.Sequential(
+                nn.Linear(hidden + arch["state_hidden"], arch["head_hidden"]),
+                nn.ReLU(inplace=True),
+                nn.Linear(arch["head_hidden"], self.goal_dim),
+            )
 
         mean = meta.get("state_mean")
         std = meta.get("state_std")
@@ -236,8 +249,9 @@ class VAPolicy(nn.Module):
                              f"{(self.far_h, self.far_w)} prepooled form, got {(h, w)}")
         return far
 
-    def forward(self, near: torch.Tensor, far: torch.Tensor,
-                state: torch.Tensor) -> torch.Tensor:
+    def forward(self, near: torch.Tensor, far: torch.Tensor, state: torch.Tensor,
+                with_goal: bool = False):
+        """Actions ``(B, action_dim)``; with ``with_goal`` also ``(B, goal_dim)``."""
         batch, steps = near.shape[0], near.shape[1]
         near = near.reshape(batch * steps, *near.shape[2:])
         far = self._far_frames(far.reshape(batch * steps, *far.shape[2:]))
@@ -248,4 +262,10 @@ class VAPolicy(nn.Module):
             lo, hi = self.ball_state_dims
             state_in = torch.cat([state_in[:, :lo], torch.zeros_like(state_in[:, lo:hi]),
                                   state_in[:, hi:]], dim=1)
-        return self.head(torch.cat([hidden[:, -1], self.state_mlp(state_in)], dim=1))
+        feat = torch.cat([hidden[:, -1], self.state_mlp(state_in)], dim=1)
+        action = self.head(feat)
+        if not with_goal:
+            return action
+        if not self.goal_dim:
+            raise RuntimeError("checkpoint has no goal head (meta goal_dim is 0)")
+        return action, self.goal_head(feat)
