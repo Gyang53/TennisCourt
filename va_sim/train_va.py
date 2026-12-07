@@ -447,7 +447,8 @@ def save_checkpoint(path: Path, model: VAPolicy, meta: dict) -> None:
 def make_meta(cache: EpisodeCache, T: int, state_mean: np.ndarray,
               state_std: np.ndarray, weight: np.ndarray, vmax,
               env_scale=DEFAULT_VMAX, mask_ball: bool = True,
-              head: str = "goal", far_pool: int = FAR_POOL) -> dict:
+              head: str = "goal", far_pool: int = FAR_POOL,
+              near_stem: int = 8) -> dict:
     return {
         "T": int(T),
         "H": int(cache.H),
@@ -470,7 +471,8 @@ def make_meta(cache: EpisodeCache, T: int, state_mean: np.ndarray,
         "goal_mid": ([float(v) for v in gs.GOAL_MID] if head == "goal"
                      else [0.0] * 6),
         "arch": {k: list(v) if isinstance(v, tuple) else v
-                 for k, v in ARCH_DEFAULTS.items()} | {"far_stem_pool": int(far_pool)},
+                 for k, v in ARCH_DEFAULTS.items()} | {"far_stem_pool": int(far_pool),
+                                                       "stem_pool": int(near_stem)},
         "far_prepool": int(cache.far_pool),
         "data": cache.name,
     }
@@ -499,7 +501,8 @@ def train(args: argparse.Namespace) -> dict:
     env_scale = tuple(v * g for v, g in zip(vmax, gains))
     mask_ball = args.ball_mask == "on"
     meta = make_meta(cache, args.T, state_mean, state_std, weight, vmax, env_scale,
-                     mask_ball=mask_ball, head=args.head, far_pool=args.far_pool)
+                     mask_ball=mask_ball, head=args.head, far_pool=args.far_pool,
+                     near_stem=args.near_stem)
 
     device = torch.device(args.device if args.device else
                           ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -845,6 +848,9 @@ def main() -> None:
                     help="on = deployable vision-only policy (ball channels 6-11 "
                          "masked); off = the detector/state ceiling (channels kept, "
                          "e.g. a perfect ball track from a perception front-end)")
+    ap.add_argument("--near-stem", type=int, choices=(4, 8), default=8,
+                    help="near-stream max-pool stem: 8 = 6 cm bins at 3 m (arch "
+                         "default), 4 = 3 cm bins at 4x the stem conv cost")
     ap.add_argument("--goal-weight", type=float, default=1.0,
                     help="weight of the interception-point loss (xy + time + valid)")
     ap.add_argument("--action-weight", type=float, default=0.3,
