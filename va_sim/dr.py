@@ -21,6 +21,8 @@ import numpy as np
 
 VACAM = "VACam"
 FARCAM = "VAFarCam"
+STEREOL = "StereoL"
+STEREOR = "StereoR"
 GEOMS = ("court", "ground", "ball")
 
 
@@ -60,8 +62,10 @@ class DomainRand:
         self.light_ambient = np.full(3, 0.3)
         self.dir_angles = (0.0, 0.0)
         self.geom_scale = {name: np.ones(3) for name in GEOMS}
-        self.cam_pos = {VACAM: np.zeros(3), FARCAM: np.zeros(3)}
-        self.cam_ang = {VACAM: np.zeros(2), FARCAM: np.zeros(2)}
+        self.cam_pos = {VACAM: np.zeros(3), FARCAM: np.zeros(3),
+                        STEREOL: np.zeros(3), STEREOR: np.zeros(3)}
+        self.cam_ang = {VACAM: np.zeros(2), FARCAM: np.zeros(2),
+                        STEREOL: np.zeros(2), STEREOR: np.zeros(2)}
         self._bright = 0.0
         self._contrast = 1.0
         self._gamma = 1.0
@@ -92,7 +96,7 @@ class DomainRand:
         }
 
         # Camera pose: +-0.02 m, yaw/pitch +-2 deg, both cameras.
-        for name in (VACAM, FARCAM):
+        for name in (VACAM, FARCAM, STEREOL, STEREOR):
             self.cam_pos[name] = s * rng.uniform(-0.02, 0.02, size=3)
             self.cam_ang[name] = s * rng.uniform(-2.0, 2.0, size=2)  # degrees
 

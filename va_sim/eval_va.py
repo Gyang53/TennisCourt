@@ -276,18 +276,25 @@ class StereoCam:
         self.data = mujoco.MjData(self.model)
         self.applier = PhysicsStateApplier(env, self.model)
         self.renderer = mujoco.Renderer(self.model, det.H, det.W)
+        self.dr = None
 
     def render(self, snapshot: np.ndarray):
         """``(n, 1+nq+nv)`` -> two ``(n, band_h, W, 3)`` uint8 bands."""
         n = snapshot.shape[0]
         left = np.empty((n, self.h, self.w, 3), dtype=np.uint8)
         right = np.empty_like(left)
+        if self.dr is not None:
+            self.dr.apply(self.model, "StereoL")
+            self.dr.apply(self.model, "StereoR")
         for row in range(n):
             self.applier.apply(snapshot[row], self.data)
             self.renderer.update_scene(self.data, camera="StereoL")
             left[row] = self.renderer.render()[self.band[0]:self.band[1]]
             self.renderer.update_scene(self.data, camera="StereoR")
             right[row] = self.renderer.render()[self.band[0]:self.band[1]]
+            if self.dr is not None:
+                left[row] = self.dr.perturb(left[row])
+                right[row] = self.dr.perturb(right[row])
         return left, right
 
     def close(self) -> None:
@@ -780,6 +787,7 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
         stereo_cam = None
         if getattr(source, "needs_stereo", False):
             stereo_cam = StereoCam(env)
+            stereo_cam.dr = getattr(source, "dr", None)
         if source.visual:
             camera = VACam(env, source.H, source.W)
             camera.dr = getattr(source, "dr", None)
