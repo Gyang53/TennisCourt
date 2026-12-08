@@ -170,6 +170,12 @@ def main() -> None:
                     help="teacher regulariser: MSE(mean action, teacher PD action) "
                          "added to the PPO loss (DAgger-style prior; the teacher "
                          "sees the privileged state, the policy does not)")
+    ap.add_argument("--terminal-bc-mult", type=float, default=1.0,
+                    help="multiply the BC weight by up to this for samples whose "
+                         "ball xy distance is below --terminal-dist (1.0 = off)")
+    ap.add_argument("--terminal-dist", type=float, default=1.0,
+                    help="ball xy distance (m) under which --terminal-bc-mult "
+                         "ramps the BC weight linearly from 1 to the mult")
     ap.add_argument("--init", type=Path, default=None,
                     help="warm start a VRLPolicy checkpoint (same obs mode)")
     ap.add_argument("--far", action="store_true",
@@ -196,6 +202,16 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=256)
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
+    if args.terminal_bc_mult != 1.0:
+        if args.terminal_bc_mult < 0.0:
+            ap.error("--terminal-bc-mult must be >= 0")
+        if args.terminal_dist <= 0.0:
+            ap.error("--terminal-dist must be > 0")
+        if args.bc_weight <= 0.0:
+            print("[vrl] terminal-bc has no effect without --bc-weight > 0",
+                  flush=True)
+        print(f"[vrl] terminal-bc weight mult={args.terminal_bc_mult} "
+              f"dist={args.terminal_dist} m", flush=True)
 
     import eval_va as ev
 
@@ -254,6 +270,7 @@ def main() -> None:
             break
         frames, propris, actions, logps, values, rewards, dones, priors = \
             [], [], [], [], [], [], [], []
+        terminal_w = []
         fars = []
         t0 = time.perf_counter()
         obs_cur = state.obs["obs"][:, :12].detach().clone()
@@ -284,6 +301,11 @@ def main() -> None:
                 if teacher is not None:
                     prior = teacher.act(env, state, np.ones(args.envs, dtype=bool),
                                         None, None)
+                    # channels 6-8 are ball relative position / 5 (base_state),
+                    # so the metric xy distance is 5 * norm.
+                    d_ball = 5.0 * prop[:, 6:8].norm(dim=-1)
+                    w_bc = 1.0 + (args.terminal_bc_mult - 1.0) * torch.clamp(
+                        1.0 - d_ball / args.terminal_dist, 0.0, 1.0)
             # the UniLab mujoco backend is a CPU env: the action contract is CPU
             state = env.step(action.detach().to(env.device))
             reward = state.reward.detach().to(device=device, dtype=torch.float32)
@@ -296,6 +318,7 @@ def main() -> None:
                 caught += int(got[row])
             if teacher is not None:
                 priors.append(prior.detach().to(device=device, dtype=torch.float32))
+                terminal_w.append(w_bc.detach().to(device=device, dtype=torch.float32))
             if far_cam is not None:
                 fars.append(far_u8)
             frames.append(obs)
@@ -342,6 +365,7 @@ def main() -> None:
         adv_flat = adv.reshape(-1)
         ret_flat = ret.reshape(-1)
         prior_flat = torch.cat(priors) if priors else None
+        w_flat = torch.stack(terminal_w).reshape(-1) if terminal_w else None
         far_flat = torch.stack(fars).reshape(-1, *fars[0].shape[1:]) if fars else None
         obs_flat = torch.cat(frames)
         prop_flat = torch.cat(propris)
@@ -367,7 +391,8 @@ def main() -> None:
                 loss = pg + 0.5 * vloss - args.entropy * ent
                 bc = torch.zeros((), device=device)
                 if prior_flat is not None:
-                    bc = F.mse_loss(dist.mean, prior_flat[mb])
+                    err = (dist.mean - prior_flat[mb]).square().mean(-1)
+                    bc = (err * w_flat[mb]).mean()
                     loss = loss + args.bc_weight * bc
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
