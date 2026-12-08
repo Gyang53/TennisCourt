@@ -217,6 +217,11 @@ def main() -> None:
     ap.add_argument("--serve-speed", type=float, nargs=2, default=None,
                     metavar=("LO", "HI"))
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--dr", action="store_true",
+                    help="domain-randomise the camera obs: light/colour/camera pose "
+                         "per iteration + shared photometric jitter (default off)")
+    ap.add_argument("--dr-seed", type=int, default=7)
+    ap.add_argument("--dr-strength", type=float, default=1.0)
     ap.add_argument("--timebox", type=float, default=1200.0)
     ap.add_argument("--out", type=Path, default=RUNS / "vrl/ppo.pt")
     ap.add_argument("--T", type=int, default=DEFAULT_T)
@@ -270,6 +275,17 @@ def main() -> None:
         print(f"[vrl] far band rows {far_cam.crop} -> {band_h}x{band_w} "
               f"(ball {1559*0.067/20:.1f}px @20m before the {args.far_pool2}x pool)",
               flush=True)
+    dr = None
+    if args.dr:
+        from dr import DomainRand
+
+        dr = DomainRand(args.dr_seed, strength=args.dr_strength)
+        if camera is not None:
+            camera.dr = dr
+        if far_cam is not None:
+            far_cam.dr = dr
+        print(f"[vrl] domain randomisation seed={args.dr_seed} "
+              f"strength={args.dr_strength}", flush=True)
     teacher = None
     if args.bc_weight > 0.0:
         teacher = ev.TeacherSource(act_cfg)
@@ -290,6 +306,8 @@ def main() -> None:
         if time.perf_counter() - started > args.timebox:
             print(f"[vrl] timebox {args.timebox:.0f}s at iteration {it}", flush=True)
             break
+        if dr is not None:
+            dr.resample()
         frames, propris, actions, logps, values, rewards, dones, priors = \
             [], [], [], [], [], [], [], []
         terminal_w = []

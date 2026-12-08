@@ -165,14 +165,19 @@ class VACam:
         self.data = mujoco.MjData(self.model)
         self.applier = PhysicsStateApplier(env, self.model)
         self.renderer = mujoco.Renderer(self.model, self.height, self.width)
+        self.dr = None
 
     def render(self, snapshot: np.ndarray) -> np.ndarray:
         """Render every row of a ``(n, 1+nq+nv)`` snapshot to ``(n, H, W, 3)`` uint8."""
         frames = np.empty((snapshot.shape[0], self.height, self.width, 3), dtype=np.uint8)
+        if self.dr is not None:
+            self.dr.apply(self.model, "VACam")
         for row in range(snapshot.shape[0]):
             self.applier.apply(snapshot[row], self.data)
             self.renderer.update_scene(self.data, camera="VACam")
             frames[row] = self.renderer.render()
+            if self.dr is not None:
+                frames[row] = self.dr.perturb(frames[row])
         return frames
 
     def close(self) -> None:
@@ -220,14 +225,19 @@ class FarCam:
         self.h = self.crop[1] - self.crop[0]
         self.w = self.raw_w
         self.ph, self.pw = self.h // self.pool, self.w // self.pool
+        self.dr = None
 
     def render(self, snapshot: np.ndarray) -> np.ndarray:
         """Rows of ``(540, 1920, 3)`` -> pooled ``(480, 160, 3)`` uint8 per row."""
         out = np.empty((snapshot.shape[0], self.ph, self.pw, 3), dtype=np.uint8)
+        if self.dr is not None:
+            self.dr.apply(self.model, "VAFarCam")
         for row in range(snapshot.shape[0]):
             self.applier.apply(snapshot[row], self.data)
             self.renderer.update_scene(self.data, camera="VAFarCam")
             band = self.renderer.render()[self.crop[0]:self.crop[1]]
+            if self.dr is not None:
+                band = self.dr.perturb(band)
             out[row] = band.reshape(self.ph, self.pool, self.pw, self.pool, 3).max(axis=(1, 3))
         return out
 
@@ -589,6 +599,7 @@ class VRLSource(ActionSource):
         self.far_cam = FarCam(env, height=int(meta["far_render"][0]),
                               width=int(meta["far_render"][1]), pool=1,
                               crop=meta["far_crop"])
+        self.far_cam.dr = getattr(self, "dr", None)
         self.far_pool2 = int(meta.get("far_pool2", 2))
 
     def act(self, env, state, active, frames, far=None, stereo=None):
@@ -771,9 +782,11 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
             stereo_cam = StereoCam(env)
         if source.visual:
             camera = VACam(env, source.H, source.W)
+            camera.dr = getattr(source, "dr", None)
             if getattr(source, "needs_far", False):
                 far_ring = FrameRing(envs, source.T, source.far_h, source.far_w)
                 far_camera = FarCam(env, pool=source.far_pool)
+                far_camera.dr = getattr(source, "dr", None)
         active = np.ones(envs, dtype=bool)
         stage = None
         diag = [None] * envs
@@ -945,6 +958,11 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=DEFAULT_W,
                     help="frame width for --random (checkpoint meta otherwise)")
     ap.add_argument("--label", default=None, help="output label (default: mode / ckpt name)")
+    ap.add_argument("--dr-eval", type=int, default=None, metavar="SEED",
+                    help="held-out domain-randomised eval: randomise light/colour/"
+                         "camera/photometry once from SEED (default: clean)")
+    ap.add_argument("--dr-strength", type=float, default=1.0,
+                    help="domain-randomisation strength (0 = no-op, 1 = full)")
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -1012,6 +1030,13 @@ def main() -> None:
                               far_pool=int(meta.get("far_prepool", 4)),
                               ball_state=args.ball_state)
         mode_name = "ckpt"
+    dr = None
+    if args.dr_eval is not None:
+        from dr import DomainRand
+
+        dr = DomainRand(int(args.dr_eval), strength=args.dr_strength)
+        dr.resample()
+        source.dr = dr
     serve = {"speed_range": list(params.speed_range), "radius": float(params.radius),
              "aim": list(params.aim)}
 
