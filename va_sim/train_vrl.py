@@ -99,6 +99,19 @@ class VRLPolicy(nn.Module):
         # to the mean return (measured: entropy pinned at 4.3, 0.2% catch in 1400
         # episodes).  0.13 is ~0.5 m/s of wheel-command noise.
         self.log_std = nn.Parameter(torch.full((self.action_dim,), -2.0))
+        # optional gated terminal residual (finetune_terminal.py): off unless the
+        # checkpoint meta opts in, so old checkpoints load strict=True unchanged
+        self.terminal_head = bool(meta.get("terminal_head", False))
+        if self.terminal_head:
+            self.term_gate = nn.Linear(hidden, 1)
+            self.term_head = nn.Sequential(
+                nn.Linear(hidden, 64), nn.ReLU(inplace=True),
+                nn.Linear(64, self.action_dim))
+            # gate sigmoid(0) = 0.5 times a zero residual -> base action at init
+            nn.init.zeros_(self.term_gate.weight)
+            nn.init.zeros_(self.term_gate.bias)
+            nn.init.zeros_(self.term_head[-1].weight)
+            nn.init.zeros_(self.term_head[-1].bias)
 
     def trunk(self, obs, state, far=None):
         state = (state - self.get_buffer("state_mean")) / self.get_buffer("state_std")
@@ -114,13 +127,22 @@ class VRLPolicy(nn.Module):
         h = self.fuse(torch.cat([feat, self.state_mlp(state)], dim=1))
         return self.body(h)
 
+    def residual(self, h):
+        """Gated terminal residual (requires ``terminal_head``); exactly 0 at init."""
+        return torch.sigmoid(self.term_gate(h)) * self.term_head(h)
+
+    def mu(self, h):
+        """Pre-tanh action: the base linear mean plus the gated residual."""
+        base = self.mean(h)
+        return base + self.residual(h) if self.terminal_head else base
+
     def forward(self, obs, state, far=None):
         h = self.trunk(obs, state, far)
-        return torch.tanh(self.mean(h)), self.value(h).squeeze(-1)
+        return torch.tanh(self.mu(h)), self.value(h).squeeze(-1)
 
     def distribution(self, obs, state, far=None):
         h = self.trunk(obs, state, far)
-        mu = self.mean(h)
+        mu = self.mu(h)
         return torch.distributions.Normal(torch.tanh(mu), self.log_std.exp()), self.value(h).squeeze(-1)
 
     def act(self, obs, state, far=None, deterministic: bool = False) -> torch.Tensor:
