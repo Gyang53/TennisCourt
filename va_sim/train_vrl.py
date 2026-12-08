@@ -222,6 +222,11 @@ def main() -> None:
                          "per iteration + shared photometric jitter (default off)")
     ap.add_argument("--dr-seed", type=int, default=7)
     ap.add_argument("--dr-strength", type=float, default=1.0)
+    ap.add_argument("--dr-phys", action="store_true",
+                    help="physics DR: reset-randomise body mass, wheel friction, "
+                         "joint damping/frictionloss and drive gains (default off)")
+    ap.add_argument("--dr-phys-strength", type=float, default=1.0,
+                    help="physics-DR strength (0 = no-op, 1 = full bands)")
     ap.add_argument("--timebox", type=float, default=1200.0)
     ap.add_argument("--out", type=Path, default=RUNS / "vrl/ppo.pt")
     ap.add_argument("--T", type=int, default=DEFAULT_T)
@@ -246,8 +251,13 @@ def main() -> None:
     np.random.seed(args.seed)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    cfg, override, params, act_cfg = ev.build_cfg(args.seed, args.radius, args.serve_speed)
+    cfg, override, params, act_cfg = ev.build_cfg(
+        args.seed, args.radius, args.serve_speed, phys_dr=args.dr_phys,
+        phys_seed=args.dr_seed, phys_strength=args.dr_phys_strength)
     env, state = ev.make_env(cfg, override, args.envs)
+    if args.dr_phys:
+        print(f"[vrl] physics DR seed={args.dr_seed} "
+              f"strength={args.dr_phys_strength}", flush=True)
     camera = ev.VACam(env, args.height, args.width) if args.obs == "pixels" else None
     ring = ev.FrameRing(args.envs, args.T, args.height, args.width) if camera else None
     meta = {

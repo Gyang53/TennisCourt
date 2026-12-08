@@ -85,11 +85,15 @@ BALL_STATE_CHANNELS = slice(6, 12)
 
 
 # --------------------------------------------------------------- env + config
-def build_cfg(cfg_seed: int, radius: float | None = None, speed=None):
+def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
+              phys_dr: bool = False, phys_seed: int = 0,
+              phys_strength: float = 1.0):
     """Compose the task cfg with the v2 serve/envelope overrides and the env override.
 
     ``radius=None`` keeps the task config's aim radius (1.5 m for this task);
     an explicit value matches a policy trained on a different serve tier.
+    ``phys_dr`` adds the reset-mode physics randomisation terms from
+    ``dr_phys.py`` (default off, so the env is untouched).
     """
     from omegaconf import OmegaConf
     from unilab.visualization.interactive_playback import build_offpolicy_env_cfg_override
@@ -109,6 +113,10 @@ def build_cfg(cfg_seed: int, radius: float | None = None, speed=None):
     act_cfg.decel = list(ENVELOPE["decel"])
     act_cfg.yaw_accel = float(ENVELOPE["yaw_accel"])
     act_cfg.gains = list(act_cfg.get("gains", [0.94, 0.93, 0.95]))
+    if phys_dr:
+        from dr_phys import inject_physics_dr
+
+        inject_physics_dr(cfg, phys_seed, phys_strength)
     cfg.algo.seed = cfg_seed
     override = build_offpolicy_env_cfg_override("sac", cfg, root_dir=str(REPO))
     override["seed"] = cfg_seed
@@ -127,6 +135,13 @@ def make_env(cfg, override, envs: int):
     env = registry_env_factory(cfg.training.task_name, cfg.training.sim_backend)(envs, override)
     if int(env.cfg.seed) != int(override["seed"]):
         raise RuntimeError(f"env seed {env.cfg.seed} != requested {override['seed']}")
+    from omegaconf import OmegaConf
+
+    phys_seed = OmegaConf.select(cfg, "phys_dr_seed", default=None)
+    if phys_seed is not None:
+        # Held-out physics-DR stream: seed the reset RNG before the bootstrap
+        # reset so the injected terms draw from SEED, not the env seed.
+        env.rng.manual_seed(int(phys_seed))
     state = env.init_state()
     env.set_episode_length_buf(torch.zeros(envs, dtype=torch.int64, device=env.device))
     env.set_autoreset(False)
@@ -971,6 +986,11 @@ def main() -> None:
                          "camera/photometry once from SEED (default: clean)")
     ap.add_argument("--dr-strength", type=float, default=1.0,
                     help="domain-randomisation strength (0 = no-op, 1 = full)")
+    ap.add_argument("--dr-phys", action="store_true",
+                    help="physics DR: reset-randomise body mass, wheel friction, "
+                         "joint damping/frictionloss and drive gains (default off)")
+    ap.add_argument("--dr-phys-strength", type=float, default=1.0,
+                    help="physics-DR strength (0 = no-op, 1 = full bands)")
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -978,17 +998,23 @@ def main() -> None:
         sys.exit("--ball-state applies to --ckpt only (the teacher is state-based).")
     if args.control != "auto" and not args.ckpt:
         sys.exit("--control applies to --ckpt only (the teacher always drives by PD).")
+    # Physics DR is on with --dr-phys alone, or implied by --dr-eval SEED (the
+    # held-out seed drives both the visual and the physics draws).
+    phys_dr = bool(args.dr_phys or args.dr_eval is not None)
+    phys_seed = int(args.dr_eval) if args.dr_eval is not None else int(args.cfg_seed)
+    phys_strength = float(args.dr_phys_strength)
+    phys = dict(phys_dr=phys_dr, phys_seed=phys_seed, phys_strength=phys_strength)
     control = None
     if args.teacher:
         label = args.label or "teacher"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed)
+                                                   args.serve_speed, **phys)
         source = TeacherSource(act_cfg)
         mode_name = "teacher"
     elif args.vrl is not None:
         label = args.label or "vrl"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed)
+                                                   args.serve_speed, **phys)
         sys.path.insert(0, str(REPO / "va_sim"))
         from train_vrl import VRLPolicy
 
@@ -1003,13 +1029,13 @@ def main() -> None:
     elif args.stereo:
         label = args.label or "stereo"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed)
+                                                   args.serve_speed, **phys)
         source = StereoSource(act_cfg)
         mode_name = "stereo"
     elif args.random:
         label = args.label or "random"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed)
+                                                   args.serve_speed, **phys)
         source = RandomSource(args.frames, args.height, args.width, args.pool_seed)
         mode_name = "random"
     else:
@@ -1017,7 +1043,7 @@ def main() -> None:
         policy, meta = load_policy(args.ckpt)
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed)
+                                                   args.serve_speed, **phys)
         control = args.control
         if control == "auto":
             control = (str(meta.get("goal_kind", "goal"))
@@ -1053,6 +1079,10 @@ def main() -> None:
           f"cfg_seed={args.cfg_seed}  pool_seed={args.pool_seed}..{args.pool_seed + args.batches - 1}")
     print(f"serve speed {serve['speed_range']} m/s  radius {serve['radius']}  aim {serve['aim']}  "
           f"action vmax {ENVELOPE['vmax']} accel {ENVELOPE['accel']}")
+    if phys_dr:
+        print(f"physics DR seed {phys_seed} strength {phys_strength}: mass +-10%, "
+              "wheel friction +-20%, joint damping/frictionloss +-30%, gains +-10% "
+              "(bands at strength 1)")
     if mode_name == "stereo":
         print(f"stereo detector: two {1920}x{1080} views, baseline "
               f"{2*0.30:.2f} m, band rows {440}..{1080}, colour threshold")
@@ -1129,6 +1159,8 @@ def main() -> None:
         "pool_seed0": args.pool_seed,
         "serve": serve,
         "action_envelope": ENVELOPE,
+        "phys_dr": ({"seed": phys_seed, "strength": phys_strength}
+                    if phys_dr else None),
         "state_ball_channels": args.ball_state,
         "control": control,
         "decided": decided,
