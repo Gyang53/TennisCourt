@@ -45,6 +45,8 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--terminal-dist", type=float, default=1.0,
                     help="ball xy distance (m) under which samples are terminal")
+    ap.add_argument("--bands", nargs="+", default=None, metavar="LO:HI",
+                    help="collect terminal samples from each serve band (default: the base checkpoint band)")
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--timebox", type=float, default=600.0, help="collection budget (s)")
     ap.add_argument("--out", type=Path, default=RUNS / "vrl_terminal_head/ppo.pt")
@@ -75,108 +77,122 @@ def main() -> None:
     policy.to(device)
     opt = torch.optim.Adam(trainable, lr=args.lr, eps=1e-5)
 
-    cfg, override, _params, act_cfg = ev.build_cfg(
-        0, base_meta.get("radius"), base_meta.get("serve_speed"))
-    env, state = ev.make_env(cfg, override, args.envs)
-    camera = ev.VACam(env, policy.H, policy.W) if policy.obs == "pixels" else None
-    ring = ev.FrameRing(args.envs, policy.T, policy.H, policy.W) if camera else None
-    far_cam = None
-    band_h = band_w = 0
-    if policy.far:
-        far_render = base_meta.get("far_render", [720, 960])
-        far_cam = ev.FarCam(env, height=int(far_render[0]),
-                            width=int(far_render[1]), pool=1)
-        pool2 = int(meta.get("far_pool2", 2))
-        h_raw = far_cam.crop[1] - far_cam.crop[0]
-        h_even = h_raw - h_raw % pool2
-        far_cam.crop = (far_cam.crop[1] - h_even, far_cam.crop[1])
-        far_cam.h = h_even
-        far_cam.ph = h_even // far_cam.pool
-        band_h = h_even // pool2
-        band_w = far_cam.w // pool2
-        for key, val in (("far_render", [int(far_render[0]), int(far_render[1])]),
-                         ("far_pool2", pool2),
-                         ("far_h", band_h), ("far_w", band_w),
-                         ("far_crop", [far_cam.crop[0], far_cam.crop[1]])):
-            if base_meta.get(key) != val:
-                print(f"[term] meta {key}: {base_meta.get(key)} -> {val}", flush=True)
-            meta[key] = val
-    teacher = ev.TeacherSource(act_cfg)
-    teacher.attach(env)
-
+    bands = [[float(v) for v in spec.split(":")] for spec in args.bands] \
+        if args.bands else [list(base_meta.get("serve_speed") or [12.0, 16.0])]
+    iters_per = max(1, args.collect_iters // len(bands))
+    print(f"[term] bands {bands}  iters/band {iters_per}", flush=True)
     obs_buf, far_buf, prop_buf, tgt_buf, term_buf = [], [], [], [], []
     n_term = n_non = 0
     caught = played = 0
-    obs_cur = state.obs["obs"][:, :12].detach().clone()
     started = time.perf_counter()
     policy.eval()
-    collect_iters = steps_done = 0
-    for it in range(args.collect_iters):
+    steps_done = 0
+    for bi, band in enumerate(bands):
         if time.perf_counter() - started > args.timebox:
-            print(f"[term] timebox {args.timebox:.0f}s at collection {it}", flush=True)
             break
-        collect_iters += 1
-        for step in range(args.steps):
-            steps_done += 1
-            if camera is not None:
-                snap = np.asarray(env.get_physics_state_snapshot())
-                ring.push(camera.render(snap))
-                obs = prepool(ring.window().to(device), STEM_POOL)
-                far_u8 = None
-                if far_cam is not None:
-                    band = far_cam.render(snap)          # (n, h, w, 3) uint8
-                    if meta["far_pool2"] > 1:
-                        p = meta["far_pool2"]
-                        band = band.reshape(band.shape[0], band_h, p, band_w, p, 3).max(axis=(2, 4))
-                    far_u8 = torch.from_numpy(np.ascontiguousarray(band.transpose(0, 3, 1, 2)))
-            else:
-                obs = obs_cur[:, 6:12].to(device, torch.float32)
-                far_u8 = None
-            prop = obs_cur.to(device, torch.float32)
-            with torch.no_grad():
-                far_t = far_u8.to(device).float().div_(255.0) if far_u8 is not None else None
-                base_act = policy.act(obs, prop, far_t, deterministic=True)
-            teacher_act = teacher.act(env, state, np.ones(args.envs, dtype=bool),
-                                      None, None)
-            teacher_act = teacher_act.detach().to(device=device, dtype=torch.float32)
-            # channels 6-8 are ball relative position / 5 (base_state)
-            d_ball = 5.0 * prop[:, 6:8].norm(dim=-1)
-            term = d_ball < args.terminal_dist
-            # terminal -> the privileged teacher; elsewhere -> the base action so
-            # the residual is pushed back to zero
-            tgt = torch.where(term[:, None], teacher_act, base_act)
-            keep = term | (torch.rand(args.envs, device=device) < NONTERMINAL_KEEP)
-            n_term += int(term.sum())
-            n_non += int((~term).sum())
-            if bool(keep.any()):
-                obs_buf.append(obs[keep].cpu())
-                prop_buf.append(prop[keep].cpu())
-                tgt_buf.append(tgt[keep].cpu())
-                term_buf.append(term[keep].cpu())
-                far_buf.append(far_u8[keep.cpu()] if far_u8 is not None else None)
-            state = env.step(base_act.detach().to(env.device))
-            done = (state.terminated | state.truncated)
-            got = env.termination_manager.get_term("caught").detach().cpu().numpy().astype(bool)
-            ended = done.detach().cpu().numpy().astype(bool)
-            for row in np.flatnonzero(ended):
-                played += 1
-                caught += int(got[row])
-            teacher.after_step(ended)
-            obs_next = state.obs["obs"][:, :12].detach().clone()
-            ids = np.flatnonzero(ended)
-            if ids.size:
-                reset_obs, _info = env.reset(torch.as_tensor(ids, dtype=torch.int64,
-                                                             device=env.device))
-                fresh = reset_obs["obs"] if isinstance(reset_obs, dict) else reset_obs
-                fresh = torch.as_tensor(fresh).detach()
-                if fresh.shape[0] == len(ids):
-                    obs_next[torch.as_tensor(ids, device=obs_next.device)] = fresh[:, :12]
+        cfg, override, _params, act_cfg = ev.build_cfg(
+            0, base_meta.get("radius"), base_meta.get("serve_speed"))
+        env, state = ev.make_env(cfg, override, args.envs)
+        camera = ev.VACam(env, policy.H, policy.W) if policy.obs == "pixels" else None
+        ring = ev.FrameRing(args.envs, policy.T, policy.H, policy.W) if camera else None
+        far_cam = None
+        band_h = band_w = 0
+        if policy.far:
+            far_render = base_meta.get("far_render", [720, 960])
+            far_cam = ev.FarCam(env, height=int(far_render[0]),
+                                width=int(far_render[1]), pool=1)
+            pool2 = int(meta.get("far_pool2", 2))
+            h_raw = far_cam.crop[1] - far_cam.crop[0]
+            h_even = h_raw - h_raw % pool2
+            far_cam.crop = (far_cam.crop[1] - h_even, far_cam.crop[1])
+            far_cam.h = h_even
+            far_cam.ph = h_even // far_cam.pool
+            band_h = h_even // pool2
+            band_w = far_cam.w // pool2
+            for key, val in (("far_render", [int(far_render[0]), int(far_render[1])]),
+                             ("far_pool2", pool2),
+                             ("far_h", band_h), ("far_w", band_w),
+                             ("far_crop", [far_cam.crop[0], far_cam.crop[1]])):
+                if base_meta.get(key) != val:
+                    print(f"[term] meta {key}: {base_meta.get(key)} -> {val}", flush=True)
+                meta[key] = val
+        teacher = ev.TeacherSource(act_cfg)
+        teacher.attach(env)
+
+        obs_cur = state.obs["obs"][:, :12].detach().clone()
+        for it in range(args.collect_iters):
+            if time.perf_counter() - started > args.timebox:
+                print(f"[term] timebox {args.timebox:.0f}s at collection {it}", flush=True)
+                break
+            for step in range(args.steps):
+                steps_done += 1
+                if camera is not None:
+                    snap = np.asarray(env.get_physics_state_snapshot())
+                    ring.push(camera.render(snap))
+                    obs = prepool(ring.window().to(device), STEM_POOL)
+                    far_u8 = None
+                    if far_cam is not None:
+                        far_raw = far_cam.render(snap)       # (n, h, w, 3) uint8
+                        if meta["far_pool2"] > 1:
+                            p = meta["far_pool2"]
+                            far_raw = far_raw.reshape(far_raw.shape[0], band_h, p,
+                                                      band_w, p, 3).max(axis=(2, 4))
+                        far_u8 = torch.from_numpy(np.ascontiguousarray(far_raw.transpose(0, 3, 1, 2)))
                 else:
-                    obs_next[torch.as_tensor(ids, device=obs_next.device)] = \
-                        fresh[torch.as_tensor(ids, device=fresh.device), :12]
-                if ring is not None:
-                    ring.reset(ids)
-            obs_cur = obs_next
+                    obs = obs_cur[:, 6:12].to(device, torch.float32)
+                    far_u8 = None
+                prop = obs_cur.to(device, torch.float32)
+                with torch.no_grad():
+                    far_t = far_u8.to(device).float().div_(255.0) if far_u8 is not None else None
+                    base_act = policy.act(obs, prop, far_t, deterministic=True)
+                teacher_act = teacher.act(env, state, np.ones(args.envs, dtype=bool),
+                                          None, None)
+                teacher_act = teacher_act.detach().to(device=device, dtype=torch.float32)
+                # channels 6-8 are ball relative position / 5 (base_state)
+                d_ball = 5.0 * prop[:, 6:8].norm(dim=-1)
+                term = d_ball < args.terminal_dist
+                # terminal -> the privileged teacher; elsewhere -> the base action so
+                # the residual is pushed back to zero
+                tgt = torch.where(term[:, None], teacher_act, base_act)
+                keep = term | (torch.rand(args.envs, device=device) < NONTERMINAL_KEEP)
+                n_term += int(term.sum())
+                n_non += int((~term).sum())
+                if bool(keep.any()):
+                    obs_buf.append(obs[keep].cpu())
+                    prop_buf.append(prop[keep].cpu())
+                    tgt_buf.append(tgt[keep].cpu())
+                    term_buf.append(term[keep].cpu())
+                    far_buf.append(far_u8[keep.cpu()] if far_u8 is not None else None)
+                state = env.step(base_act.detach().to(env.device))
+                done = (state.terminated | state.truncated)
+                got = env.termination_manager.get_term("caught").detach().cpu().numpy().astype(bool)
+                ended = done.detach().cpu().numpy().astype(bool)
+                for row in np.flatnonzero(ended):
+                    played += 1
+                    caught += int(got[row])
+                teacher.after_step(ended)
+                obs_next = state.obs["obs"][:, :12].detach().clone()
+                ids = np.flatnonzero(ended)
+                if ids.size:
+                    reset_obs, _info = env.reset(torch.as_tensor(ids, dtype=torch.int64,
+                                                                 device=env.device))
+                    fresh = reset_obs["obs"] if isinstance(reset_obs, dict) else reset_obs
+                    fresh = torch.as_tensor(fresh).detach()
+                    if fresh.shape[0] == len(ids):
+                        obs_next[torch.as_tensor(ids, device=obs_next.device)] = fresh[:, :12]
+                    else:
+                        obs_next[torch.as_tensor(ids, device=obs_next.device)] = \
+                            fresh[torch.as_tensor(ids, device=fresh.device), :12]
+                    if ring is not None:
+                        ring.reset(ids)
+                obs_cur = obs_next
+        if far_cam is not None:
+            far_cam.close()
+        if camera is not None:
+            camera.close()
+        env.close()
+        print(f"[term] band {band}: terminal {n_term} non-terminal {n_non}"
+              f" episodes {caught}/{played}", flush=True)
     collect_s = time.perf_counter() - started
     if not obs_buf:
         sys.exit("[term] no samples collected")
