@@ -46,10 +46,12 @@ def _blur3(x: np.ndarray) -> np.ndarray:
 class DomainRand:
     """Randomised light/colour/camera/photo parameters shared by one VRL run."""
 
-    def __init__(self, seed: int, enable: bool = True, strength: float = 1.0):
+    def __init__(self, seed: int, enable: bool = True, strength: float = 1.0,
+                 camera: bool = True):
         self.seed = int(seed)
         self.enable = bool(enable)
         self.strength = float(strength)
+        self.camera = bool(camera)
         if self.seed < 0:
             raise ValueError(f"dr seed must be >= 0, got {seed}")
         if self.strength < 0.0:
@@ -95,10 +97,15 @@ class DomainRand:
             "ball": 1.0 + s * rng.uniform(-0.10, 0.10, size=3),
         }
 
-        # Camera pose: +-0.02 m, yaw/pitch +-2 deg, both cameras.
-        for name in (VACAM, FARCAM, STEREOL, STEREOR):
-            self.cam_pos[name] = s * rng.uniform(-0.02, 0.02, size=3)
-            self.cam_ang[name] = s * rng.uniform(-2.0, 2.0, size=2)  # degrees
+        # Camera pose: +-0.02 m, yaw/pitch +-2 deg, both cameras (photo-only: none).
+        if self.camera:
+            for name in (VACAM, FARCAM, STEREOL, STEREOR):
+                self.cam_pos[name] = s * rng.uniform(-0.02, 0.02, size=3)
+                self.cam_ang[name] = s * rng.uniform(-2.0, 2.0, size=2)  # degrees
+        else:
+            for name in (VACAM, FARCAM, STEREOL, STEREOR):
+                self.cam_pos[name] = np.zeros(3)
+                self.cam_ang[name] = np.zeros(2)
 
         # Photometric jitter, shared by near/far for this cycle.
         self._bright = s * rng.uniform(-0.15, 0.15)

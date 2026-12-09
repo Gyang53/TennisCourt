@@ -653,16 +653,18 @@ class StereoSource(ActionSource):
 
     The deployment path: no learned policy and no privileged ball state.  Each
     control step renders the two 1080p views, finds the ball in each (yellow
-    threshold + intensity-weighted centroid), triangulates the pair with the
-    0.6 m baseline into a world point, filters it (``detect.BallTracker``), and
-    re-predicts the interception point exactly like the teacher does.  Estimated
-    vs true ball position is recorded for the report (diagnostics only).
+    threshold + intensity-weighted centroid, or a learned heatmap checkpoint
+    passed as ``detector``), triangulates the pair with the 0.6 m baseline into
+    a world point, filters it (``detect.BallTracker``), and re-predicts the
+    interception point exactly like the teacher does.  Estimated vs true ball
+    position is recorded for the report (diagnostics only).
     """
 
     needs_stereo = True
     T = H = W = None
 
-    def __init__(self, act_cfg, max_depth: float = 30.0):
+    def __init__(self, act_cfg, max_depth: float = 30.0, detector: Path | None = None,
+                 hsv: bool = False):
         import detect as det
         import goals as gs
 
@@ -673,10 +675,48 @@ class StereoSource(ActionSource):
         self.band = gs.MID_BAND
         self.safe = gs.SAFE
         self.max_depth = float(max_depth)
+        self.hsv = bool(hsv)
         self.trackers = None
         self.err = []
         self.seen = 0
         self.missed = 0
+        self.learned = None          # swapped for the colour threshold when set
+        self.learn_mod = None
+        self.learn_meta = None
+        self.learn_sigma = float(self.det.SIGMA_PX)
+        if detector is not None:
+            from detector import det as learned_mod
+
+            self.learned = learned_mod.load(detector)
+            self.learn_meta = self.learned.meta
+            self.learn_mod = learned_mod
+            band = (int(self.det.CROP[1] - self.det.CROP[0]), int(self.det.W))
+            if tuple(self.learn_meta.get("band_hw", ())) != band:
+                raise SystemExit(
+                    f"--detector: checkpoint band {self.learn_meta.get('band_hw')} "
+                    f"!= stereo band {list(band)}")
+            cam = self.learn_meta.get("camera")
+            if cam is not None:
+                for key, val in (("f_px", float(self.det.F_PX)),
+                                 ("cx", float(self.det.CX)),
+                                 ("cy", float(self.det.CY)),
+                                 ("crop", list(self.det.CROP))):
+                    if key in cam and abs(float(cam[key]) - float(val)) > 1e-6                             and key != "crop":
+                        raise SystemExit(
+                            f"--detector: checkpoint {key}={cam[key]} does not match "
+                            f"detect.{key}={val}")
+            self.learn_sigma = float(self.learn_meta.get("sigma_px", 0.7))
+
+    def _blob(self, band: np.ndarray):
+        """One view's detection in full-frame ``(u, v, conf)`` or ``None``."""
+        if self.learned is None:
+            return self.det.blob(band, mode="hsv" if self.hsv else "rgb")
+        out = self.learn_mod.blob_learned(self.learned, band,
+                                          self.learn_meta["scale"])
+        if out is None:
+            return None
+        u, v, conf = out
+        return u, v + self.det.CROP[0], conf
 
     def attach(self, env) -> None:
         n = env.num_envs
@@ -705,8 +745,8 @@ class StereoSource(ActionSource):
         for row in range(left.shape[0]):
             if not active[row]:
                 continue
-            d_l = self.det.blob(left[row])
-            d_r = self.det.blob(right[row])
+            d_l = self._blob(left[row])
+            d_r = self._blob(right[row])
             tracker = self.trackers[row]
             tracker.predict(self.age[row])
             tri = (self.det.triangulate((d_l, d_r), robot_xy[row], yaw[row])
@@ -717,7 +757,8 @@ class StereoSource(ActionSource):
                     tracker.reset(p, np.zeros(3), self.age[row], pos_var=0.3,
                                   vel_var=25.0)
                 else:
-                    tracker.update(p, self.det.measurement_cov(depth, R_wc))
+                    tracker.update(p, self.det.measurement_cov(
+                        depth, R_wc, sigma_px=self.learn_sigma))
                 self.seen += 1
                 if tracker.pos is not None:
                     err = float(np.linalg.norm(tracker.pos - true_np[row]))
@@ -949,8 +990,14 @@ def main() -> None:
     mode.add_argument("--vrl", type=Path, default=None,
                       help="train_vrl PPO checkpoint (visual RL, deterministic)")
     mode.add_argument("--stereo", action="store_true",
-                      help="colour-stereo detector + ball track + teacher PD "
+                      help="stereo detector + ball track + teacher PD "
                            "(no learned policy, no privileged state)")
+    ap.add_argument("--detector", type=Path, default=None,
+                    help="--stereo only: learned detector checkpoint "
+                         "(default: colour threshold)")
+    ap.add_argument("--det-hsv", action="store_true",
+                    help="--stereo only: hue/saturation threshold instead of the "
+                         "RGB one (robust to brightness/contrast/gamma shifts)")
     mode.add_argument("--random", action="store_true",
                       help="uniform random actions through the visual pipeline")
     ap.add_argument("--envs", type=int, default=8, help="rows per batch (one serve each)")
@@ -986,6 +1033,9 @@ def main() -> None:
                          "camera/photometry once from SEED (default: clean)")
     ap.add_argument("--dr-strength", type=float, default=1.0,
                     help="domain-randomisation strength (0 = no-op, 1 = full)")
+    ap.add_argument("--dr-photo-only", action="store_true",
+                    help="domain randomisation without camera-pose jitter "
+                         "(appearance robustness, no calibration error)")
     ap.add_argument("--dr-phys", action="store_true",
                     help="physics DR: reset-randomise body mass, wheel friction, "
                          "joint damping/frictionloss and drive gains (default off)")
@@ -998,6 +1048,8 @@ def main() -> None:
         sys.exit("--ball-state applies to --ckpt only (the teacher is state-based).")
     if args.control != "auto" and not args.ckpt:
         sys.exit("--control applies to --ckpt only (the teacher always drives by PD).")
+    if args.detector is not None and not args.stereo:
+        sys.exit("--detector applies to --stereo only.")
     # Physics DR is on with --dr-phys alone, or implied by --dr-eval SEED (the
     # held-out seed drives both the visual and the physics draws).
     phys_dr = bool(args.dr_phys or args.dr_eval is not None)
@@ -1030,7 +1082,8 @@ def main() -> None:
         label = args.label or "stereo"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
                                                    args.serve_speed, **phys)
-        source = StereoSource(act_cfg)
+        source = StereoSource(act_cfg, detector=args.detector,
+                              hsv=bool(getattr(args, "det_hsv", False)))
         mode_name = "stereo"
     elif args.random:
         label = args.label or "random"
@@ -1068,7 +1121,8 @@ def main() -> None:
     if args.dr_eval is not None:
         from dr import DomainRand
 
-        dr = DomainRand(int(args.dr_eval), strength=args.dr_strength)
+        dr = DomainRand(int(args.dr_eval), strength=args.dr_strength,
+                        camera=not args.dr_photo_only)
         dr.resample()
         source.dr = dr
     serve = {"speed_range": list(params.speed_range), "radius": float(params.radius),
@@ -1084,8 +1138,14 @@ def main() -> None:
               "wheel friction +-20%, joint damping/frictionloss +-30%, gains +-10% "
               "(bands at strength 1)")
     if mode_name == "stereo":
+        kind = ("colour threshold" if args.detector is None
+                else f"learned {args.detector}")
         print(f"stereo detector: two {1920}x{1080} views, baseline "
-              f"{2*0.30:.2f} m, band rows {440}..{1080}, colour threshold")
+              f"{2*0.30:.2f} m, band rows {440}..{1080}, {kind}")
+    if dr is not None:
+        print(f"domain randomisation seed {args.dr_eval} strength "
+              f"{args.dr_strength}"
+              + (" (photo only: no camera pose jitter)" if args.dr_photo_only else ""))
     if source.visual:
         print(f"camera VACam fovy 26  frames T={source.T} {source.H}x{source.W} (HxW)" +
               ("" if control in (None, "action") else f"  control={control}") +
@@ -1186,6 +1246,7 @@ def main() -> None:
         payload["stage"] = stage
     if mode_name == "stereo":
         payload["stereo"] = source.summary()
+        payload["detector"] = (None if args.detector is None else str(args.detector))
         print(f"  detector {source.summary()}")
     RUNS.mkdir(parents=True, exist_ok=True)
     out = RUNS / f"eval_{label}.json"

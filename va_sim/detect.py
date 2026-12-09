@@ -55,6 +55,26 @@ SIGMA_PX = 0.7                        # centroid noise [px], intensity weighted
 
 
 # ------------------------------------------------------------------ detector
+def threshold_hsv(frame: np.ndarray) -> np.ndarray:
+    """Hue/saturation gate: invariant to the brightness/contrast/gamma shifts
+    that break the RGB threshold (the yellow hue barely moves)."""
+    x = frame.astype(np.float32) / 255.0
+    r, g, b = x[..., 0], x[..., 1], x[..., 2]
+    mx = np.max(x, axis=-1)
+    mn = np.min(x, axis=-1)
+    c = mx - mn
+    hue = np.zeros_like(mx)
+    m = c > 1e-6
+    rm = m & (mx == r)
+    gm = m & (mx == g) & ~rm
+    hue[rm] = (60.0 * ((g - b)[rm] / c[rm])) % 360.0
+    hue[gm] = 60.0 * ((b - r)[gm] / c[gm]) + 120.0
+    bm = m & (mx == b) & ~rm & ~gm
+    hue[bm] = 60.0 * ((r - g)[bm] / c[bm]) + 240.0
+    sat = np.where(mx > 1e-6, c / np.maximum(mx, 1e-6), 0.0)
+    return (hue >= 35.0) & (hue <= 75.0) & (sat >= 0.45) & (mx >= 0.30)
+
+
 def threshold(frame: np.ndarray) -> np.ndarray:
     """Yellow-ball mask (the court is green/blue, the robot dark)."""
     rgb = frame.astype(np.int16)
@@ -62,14 +82,14 @@ def threshold(frame: np.ndarray) -> np.ndarray:
     return (r > 140) & (g > 120) & (b < 110) & (r - b > 60)
 
 
-def blob(frame: np.ndarray):
+def blob(frame: np.ndarray, mode: str = "rgb"):
     """Sub-pixel ball centroid + pixel area, in full-frame coordinates.
 
     The sim's ball is the only yellow object in view, so the mask's global
     centroid is the ball; the threshold's edge bias is removed by the
     intensity-weighted moment (R+G-2B) taken in a 19x19 window around it.
     """
-    mask = threshold(frame)
+    mask = threshold_hsv(frame) if mode == "hsv" else threshold(frame)
     n = int(mask.sum())
     if n < 3:
         return None
@@ -239,9 +259,10 @@ class BallTracker:
         return None if self.x is None else self.x[3:]
 
 
-def measurement_cov(depth: float, R_wc: np.ndarray) -> np.ndarray:
+def measurement_cov(depth: float, R_wc: np.ndarray,
+                    sigma_px: float = SIGMA_PX) -> np.ndarray:
     """Stereo position covariance in the world frame (depth vs lateral)."""
-    lat = max(depth, 0.3) * SIGMA_PX / F_PX
-    dep = max(depth, 0.3) ** 2 * SIGMA_PX / (F_PX * BASELINE)
+    lat = max(depth, 0.3) * sigma_px / F_PX
+    dep = max(depth, 0.3) ** 2 * sigma_px / (F_PX * BASELINE)
     D = np.diag([lat * lat, lat * lat, dep * dep])
     return R_wc @ D @ R_wc.T
