@@ -649,12 +649,13 @@ class VRLSource(ActionSource):
 
 
 class StereoSource(ActionSource):
-    """Colour stereo detector -> 3D ball track -> ``predict_targets`` -> teacher PD.
+    """Stereo detector -> 3D ball track -> ``predict_targets`` -> teacher PD.
 
     The deployment path: no learned policy and no privileged ball state.  Each
     control step renders the two 1080p views, finds the ball in each (yellow
-    threshold + intensity-weighted centroid, or a learned heatmap checkpoint
-    passed as ``detector``), triangulates the pair with the 0.6 m baseline into
+    threshold + intensity-weighted centroid, a learned heatmap checkpoint
+    passed as ``detector``, or the frame-difference motion detector
+    ``det_mode="motion"``), triangulates the pair with the 0.6 m baseline into
     a world point, filters it (``detect.BallTracker``), and re-predicts the
     interception point exactly like the teacher does.  Estimated vs true ball
     position is recorded for the report (diagnostics only).
@@ -664,10 +665,14 @@ class StereoSource(ActionSource):
     T = H = W = None
 
     def __init__(self, act_cfg, max_depth: float = 30.0, detector: Path | None = None,
-                 hsv: bool = False):
+                 det_mode: str = "rgb", motion_tau: float = 15.0):
         import detect as det
         import goals as gs
 
+        if det_mode not in ("rgb", "hsv", "motion"):
+            raise ValueError(f"StereoSource: unknown det_mode {det_mode!r}")
+        if det_mode == "motion" and detector is not None:
+            raise ValueError("StereoSource: motion detection excludes a learned detector")
         self.det = det
         self.gs = gs
         self.act_cfg = act_cfg
@@ -675,7 +680,10 @@ class StereoSource(ActionSource):
         self.band = gs.MID_BAND
         self.safe = gs.SAFE
         self.max_depth = float(max_depth)
-        self.hsv = bool(hsv)
+        self.det_mode = det_mode
+        self.tau = float(motion_tau)
+        self.prev_l = self.prev_r = None   # per-row previous band (motion mode)
+        self.has_prev = None
         self.trackers = None
         self.err = []
         self.seen = 0
@@ -710,13 +718,22 @@ class StereoSource(ActionSource):
     def _blob(self, band: np.ndarray):
         """One view's detection in full-frame ``(u, v, conf)`` or ``None``."""
         if self.learned is None:
-            return self.det.blob(band, mode="hsv" if self.hsv else "rgb")
+            return self.det.blob(band, mode="hsv" if self.det_mode == "hsv" else "rgb")
         out = self.learn_mod.blob_learned(self.learned, band,
                                           self.learn_meta["scale"])
         if out is None:
             return None
         u, v, conf = out
         return u, v + self.det.CROP[0], conf
+
+    def _motion_blob(self, band: np.ndarray, prev: np.ndarray, has_prev: bool):
+        """One view's motion detection; the colour blob covers the first frame
+        of a serve and any frame the difference yields no blob."""
+        if has_prev:
+            out = self.det.motion_blob(prev, band, self.tau)
+            if out is not None:
+                return out
+        return self.det.blob(band, mode="rgb")
 
     def attach(self, env) -> None:
         n = env.num_envs
@@ -725,6 +742,11 @@ class StereoSource(ActionSource):
         self.goal_t = np.full(n, np.inf, dtype=np.float64)
         self.goal_valid = np.zeros(n, dtype=bool)
         self.trackers = [self.det.BallTracker(flight=self.flight) for _ in range(n)]
+        if self.det_mode == "motion":
+            shape = (n, int(self.det.CROP[1] - self.det.CROP[0]), int(self.det.W), 3)
+            self.prev_l = np.empty(shape, dtype=np.uint8)
+            self.prev_r = np.empty(shape, dtype=np.uint8)
+            self.has_prev = np.zeros(n, dtype=bool)
         # frame interval of the tracker: the env's control period here; a real
         # 60 FPS camera just calls act() 1.2x per control step with dt=1/60
         try:
@@ -745,8 +767,17 @@ class StereoSource(ActionSource):
         for row in range(left.shape[0]):
             if not active[row]:
                 continue
-            d_l = self._blob(left[row])
-            d_r = self._blob(right[row])
+            if self.det_mode == "motion":
+                d_l = self._motion_blob(left[row], self.prev_l[row],
+                                        bool(self.has_prev[row]))
+                d_r = self._motion_blob(right[row], self.prev_r[row],
+                                        bool(self.has_prev[row]))
+                self.prev_l[row] = left[row]
+                self.prev_r[row] = right[row]
+                self.has_prev[row] = True
+            else:
+                d_l = self._blob(left[row])
+                d_r = self._blob(right[row])
             tracker = self.trackers[row]
             tracker.predict(self.age[row])
             tri = (self.det.triangulate((d_l, d_r), robot_xy[row], yaw[row])
@@ -787,6 +818,8 @@ class StereoSource(ActionSource):
     def after_step(self, ended) -> None:
         self.age[ended] = 0.0
         self.age += self.dt
+        if self.has_prev is not None:
+            self.has_prev[ended] = False
         for row in np.flatnonzero(ended):
             self.trackers[row] = self.det.BallTracker(flight=self.flight)
             self.goal_valid[row] = False
@@ -1001,6 +1034,12 @@ def main() -> None:
     ap.add_argument("--det-hsv", action="store_true",
                     help="--stereo only: hue/saturation threshold instead of the "
                          "RGB one (robust to brightness/contrast/gamma shifts)")
+    ap.add_argument("--det", choices=("rgb", "hsv", "motion"), default="rgb",
+                    help="--stereo only: detector front-end; 'motion' is the "
+                         "temporal frame difference (excludes --detector/--det-hsv)")
+    ap.add_argument("--motion-tau", type=float, default=15.0,
+                    help="--det motion only: per-pixel mean |cur-prev| threshold "
+                         "on the 0-255 bands")
     mode.add_argument("--random", action="store_true",
                       help="uniform random actions through the visual pipeline")
     ap.add_argument("--envs", type=int, default=8, help="rows per batch (one serve each)")
@@ -1053,6 +1092,11 @@ def main() -> None:
         sys.exit("--control applies to --ckpt only (the teacher always drives by PD).")
     if args.detector is not None and not args.stereo:
         sys.exit("--detector applies to --stereo only.")
+    if args.det != "rgb" and not args.stereo:
+        sys.exit("--det applies to --stereo only.")
+    if args.det == "motion" and (args.detector is not None or args.det_hsv):
+        sys.exit("--det motion excludes --detector and --det-hsv.")
+    det_mode = "hsv" if args.det_hsv else args.det
     # Physics DR is on with --dr-phys alone, or implied by --dr-eval SEED (the
     # held-out seed drives both the visual and the physics draws).
     phys_dr = bool(args.dr_phys or args.dr_eval is not None)
@@ -1086,7 +1130,7 @@ def main() -> None:
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
                                                    args.serve_speed, **phys)
         source = StereoSource(act_cfg, detector=args.detector,
-                              hsv=bool(getattr(args, "det_hsv", False)))
+                              det_mode=det_mode, motion_tau=args.motion_tau)
         mode_name = "stereo"
     elif args.random:
         label = args.label or "random"
@@ -1145,7 +1189,9 @@ def main() -> None:
               "wheel friction +-20%, joint damping/frictionloss +-30%, gains +-10% "
               "(bands at strength 1)")
     if mode_name == "stereo":
-        kind = ("colour threshold" if args.detector is None
+        kind = ("frame-difference motion (tau "
+                f"{args.motion_tau:g})" if det_mode == "motion"
+                else "colour threshold" if args.detector is None
                 else f"learned {args.detector}")
         print(f"stereo detector: two {1920}x{1080} views, baseline "
               f"{2*0.30:.2f} m, band rows {440}..{1080}, {kind}")

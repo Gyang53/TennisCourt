@@ -55,9 +55,8 @@ SIGMA_PX = 0.7                        # centroid noise [px], intensity weighted
 
 
 # ------------------------------------------------------------------ detector
-def threshold_hsv(frame: np.ndarray) -> np.ndarray:
-    """Hue/saturation gate: invariant to the brightness/contrast/gamma shifts
-    that break the RGB threshold (the yellow hue barely moves)."""
+def hue_sat(frame: np.ndarray):
+    """Hue [deg], saturation and max channel of a ``(..., 3)`` uint8 image."""
     x = frame.astype(np.float32) / 255.0
     r, g, b = x[..., 0], x[..., 1], x[..., 2]
     mx = np.max(x, axis=-1)
@@ -72,6 +71,13 @@ def threshold_hsv(frame: np.ndarray) -> np.ndarray:
     bm = m & (mx == b) & ~rm & ~gm
     hue[bm] = 60.0 * ((r - g)[bm] / c[bm]) + 240.0
     sat = np.where(mx > 1e-6, c / np.maximum(mx, 1e-6), 0.0)
+    return hue, sat, mx
+
+
+def threshold_hsv(frame: np.ndarray) -> np.ndarray:
+    """Hue/saturation gate: invariant to the brightness/contrast/gamma shifts
+    that break the RGB threshold (the yellow hue barely moves)."""
+    hue, sat, mx = hue_sat(frame)
     return (hue >= 35.0) & (hue <= 75.0) & (sat >= 0.45) & (mx >= 0.30)
 
 
@@ -113,6 +119,152 @@ def blob(frame: np.ndarray, mode: str = "rgb"):
     if not (CROP[0] <= v < CROP[1]):
         return None
     return u, v, n
+
+
+def yellow_weight(rgb: np.ndarray) -> np.ndarray:
+    """Soft [0, 1] hue proximity to the ball's yellow (cosine bump over
+    30..80 deg), faded by the chroma so near-grey hues carry no weight.  The
+    fade kicks in below chroma 0.35: the ball is a saturated yellow (chroma
+    ~0.64), while the grey/olive walls this pair sees are near-neutral."""
+    hue, sat, mx = hue_sat(rgb)
+    x = np.clip((hue - 30.0) / 50.0, 0.0, 1.0)
+    return (np.sin(np.pi * x) ** 2
+            * np.clip((mx * sat) / 0.35, 0.0, 1.0)).astype(np.float32)
+
+
+def _flood_component(mask: np.ndarray, v0: int, u0: int, pad: int = 96):
+    """4-connected component of ``mask`` holding ``(v0, u0)``, grown by shifted
+    ORs inside a local window (no scipy; the ball fits easily in ``pad``)."""
+    h, w = mask.shape
+    y0, y1 = max(0, v0 - pad), min(h, v0 + pad + 1)
+    x0, x1 = max(0, u0 - pad), min(w, u0 + pad + 1)
+    sub = mask[y0:y1, x0:x1]
+    comp = np.zeros_like(sub)
+    comp[v0 - y0, u0 - x0] = True
+    while True:                       # monotone, bounded by the component size
+        grow = comp.copy()
+        grow[1:] |= comp[:-1]
+        grow[:-1] |= comp[1:]
+        grow[:, 1:] |= comp[:, :-1]
+        grow[:, :-1] |= comp[:, 1:]
+        grow &= sub
+        if np.array_equal(grow, comp):
+            break
+        comp = grow
+    return comp, y0, x0
+
+
+def motion_blob(prev: np.ndarray, cur: np.ndarray, tau: float = 15.0,
+                gate: str = "yellow"):
+    """Moving-ball centroid + pixel area from the frame difference, full-frame.
+
+    ``prev``/``cur`` are two consecutive ``(H, W, 3)`` uint8 bands from the same
+    view.  The static background cancels in ``|cur - prev|`` only for a rigid
+    camera: on the robot-mounted pair the ground texture near the bottom of the
+    band shifts with every base motion, so the change mask must be gated by the
+    hue-proximity weight of the *current* frame (soft yellow bump, ``w > 0.1``)
+    to keep the ball and drop the shifted background.  The ball's motion lobe is
+    then the connected component with the highest summed score -- the weight
+    times the motion strength, which puts it at the ball's new position, not the
+    lobe it just left.  ``gate="none"`` skips the colour (pure motion) and
+    ranks by area instead.  A candidate whose score average drops below
+    ``SCORE_MIN`` per pixel (a diffuse noise cluster) is rejected and the call
+    returns ``None``.  The centroid is the motion-weighted first moment in
+    a 9x9 window around the component, as in ``blob``.
+    """
+    if gate not in ("yellow", "none"):
+        raise ValueError(f"motion_blob: gate must be 'yellow' or 'none', got {gate!r}")
+    d = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).mean(-1)
+    d = d.astype(np.float32)
+    h, w = d.shape
+    mask = d > float(tau)
+    if int(mask.sum()) < 3:
+        return None
+    vv, uu = np.nonzero(mask)
+    dsel = d[vv, uu]
+    if gate == "yellow":
+        wsel = yellow_weight(cur[vv, uu])     # weights only for the changed pixels
+        keep = wsel > 0.1                     # the soft colour gate
+        if int(keep.sum()) < 3:
+            return None
+        vv, uu, dsel = vv[keep], uu[keep], dsel[keep]
+        rank = wsel[keep] * dsel
+        mask = np.zeros((h, w), dtype=bool)
+        mask[vv, uu] = True
+    else:
+        rank = np.ones_like(dsel)
+    # coarse 4x4 block scores seed candidates; then each seed's component is
+    # flood-filled and the highest-summed component wins.  A candidate must also
+    # look like a ball, not a smear: its score has to average >= SCORE_MIN per
+    # pixel (real ball pixels are strongly yellow and strongly moving) and stay
+    # compact around its own centroid -- a shifted wall edge or a noise cloud
+    # can out-sum a small distant ball, but it never concentrates.  If nothing
+    # passes, the call returns None and the caller falls back to the colour blob.
+    SCORE_MIN = 40.0
+    COMPACTION_MIN = 0.40
+    nbx = (w + 3) // 4
+    bid = (vv // 4) * nbx + (uu // 4)
+    blocks = np.bincount(bid, weights=rank,
+                         minlength=(((h + 3) // 4) * nbx))
+    score_px = np.zeros((h, w), dtype=np.float32)
+    score_px[vv, uu] = rank
+    best = None
+    best_sum = 0.0
+    for bi in np.argsort(blocks)[::-1][:4]:
+        if blocks[bi] <= 0.0:
+            break
+        inside = bid == bi
+        k = int(np.argmax(rank[inside]))
+        comp, y0, x0 = _flood_component(mask, int(vv[inside][k]),
+                                        int(uu[inside][k]))
+        n = int(comp.sum())
+        if n < 8:                     # smaller than any ball in the band
+            continue
+        s = float(score_px[y0:y0 + comp.shape[0],
+                           x0:x0 + comp.shape[1]][comp].sum())
+        if gate == "yellow":
+            if s < SCORE_MIN * n:
+                continue
+            cv, cu = np.nonzero(comp)
+            cy, cx = int(cv.mean()) + y0, int(cu.mean()) + x0
+            # the ball is a disk: a shifted wall edge or noise cloud spreads its
+            # score over a loose bounding box, a ball fills its own
+            vh = int(cv.max()) - int(cv.min()) + 1
+            uw = int(cu.max()) - int(cu.min()) + 1
+            if n < 0.45 * vh * uw or max(vh, uw) > 3.0 * min(vh, uw):
+                continue
+            rad = max(4, int(math.sqrt(n / math.pi)))
+            ya, yb = max(0, cy - rad), min(h, cy + rad + 1)
+            xa, xb = max(0, cx - rad), min(w, cx + rad + 1)
+            # clip to the component's own window so the slices stay aligned
+            ya, yb = max(ya, y0), min(yb, y0 + comp.shape[0])
+            xa, xb = max(xa, x0), min(xb, x0 + comp.shape[1])
+            if float(score_px[ya:yb, xa:xb][comp[ya - y0:yb - y0,
+                                                 xa - x0:xb - x0]].sum()) \
+                    < COMPACTION_MIN * s:
+                continue
+        if s > best_sum:
+            best, best_sum = (comp, y0, x0), s
+    if best is None:
+        return None
+    comp, y0, x0 = best
+    n = int(comp.sum())
+    cv, cu = np.nonzero(comp)
+    vc, uc = float(cv.mean()) + y0, float(cu.mean()) + x0
+    # sub-pixel refinement: motion-weighted moment in a 9x9 window
+    yc, xc = int(vc), int(uc)
+    ya, yb = max(0, yc - 4), min(h, yc + 5)
+    xa, xb = max(0, xc - 4), min(w, xc + 5)
+    win = d[ya:yb, xa:xb]
+    sw = float(win.sum())
+    if sw > 0:
+        yy, xx = np.mgrid[ya:yb, xa:xb]
+        uc = float((win * xx).sum() / sw)
+        vc = float((win * yy).sum() / sw)
+    v = vc + CROP[0]
+    if not (CROP[0] <= v < CROP[1]):
+        return None
+    return uc, v, n
 
 
 def ray(u: float, v: float) -> np.ndarray:
