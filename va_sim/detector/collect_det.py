@@ -112,7 +112,10 @@ def main() -> None:
     import catch_tasks.manager_terms as met
     # camera-pose jitter would desynchronise the render from the nominal
     # pose used in the label projection -> appearance DR only.
-    dr = (DomainRand(args.dr_seed, strength=args.dr_strength, camera=False)
+    bg_geoms = ("court", "ground", "far_wall_low", "far_wall_high",
+                "side_wall_py", "side_wall_ny")
+    dr = (DomainRand(args.dr_seed, strength=args.dr_strength, camera=False,
+                     geoms=bg_geoms)
           if args.dr_seed >= 0 else None)
 
     for stale in out.glob('ep_*.npz'):

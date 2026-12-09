@@ -47,11 +47,12 @@ class DomainRand:
     """Randomised light/colour/camera/photo parameters shared by one VRL run."""
 
     def __init__(self, seed: int, enable: bool = True, strength: float = 1.0,
-                 camera: bool = True):
+                 camera: bool = True, geoms=None):
         self.seed = int(seed)
         self.enable = bool(enable)
         self.strength = float(strength)
         self.camera = bool(camera)
+        self.geoms = tuple(geoms or GEOMS)
         if self.seed < 0:
             raise ValueError(f"dr seed must be >= 0, got {seed}")
         if self.strength < 0.0:
@@ -63,7 +64,7 @@ class DomainRand:
         self.light_diffuse = np.full(3, 0.9)
         self.light_ambient = np.full(3, 0.3)
         self.dir_angles = (0.0, 0.0)
-        self.geom_scale = {name: np.ones(3) for name in GEOMS}
+        self.geom_scale = {name: np.ones(3) for name in self.geoms}
         self.cam_pos = {VACAM: np.zeros(3), FARCAM: np.zeros(3),
                         STEREOL: np.zeros(3), STEREOR: np.zeros(3)}
         self.cam_ang = {VACAM: np.zeros(2), FARCAM: np.zeros(2),
@@ -91,11 +92,12 @@ class DomainRand:
         self.dir_angles = tuple(s * rng.uniform(-0.2, 0.2, size=2))
 
         # Court/ground +-15% per channel (hue + scale); ball +-10%.
-        self.geom_scale = {
-            "court": 1.0 + s * rng.uniform(-0.15, 0.15, size=3),
-            "ground": 1.0 + s * rng.uniform(-0.15, 0.15, size=3),
-            "ball": 1.0 + s * rng.uniform(-0.10, 0.10, size=3),
-        }
+        jitter = {"court": 0.15, "ground": 0.15, "ball": 0.10,
+                  "far_wall_low": 0.20, "far_wall_high": 0.20,
+                  "side_wall_py": 0.20, "side_wall_ny": 0.20}
+        self.geom_scale = {name: 1.0 + s * rng.uniform(-jitter.get(name, 0.15),
+                                                       jitter.get(name, 0.15), size=3)
+                           for name in self.geoms}
 
         # Camera pose: +-0.02 m, yaw/pitch +-2 deg, both cameras (photo-only: none).
         if self.camera:
@@ -145,7 +147,7 @@ class DomainRand:
             d = _rotate(d, axis, self.dir_angles[1])
             model.light_dir[0] = d / np.linalg.norm(d)
 
-        for name in GEOMS:
+        for name in self.geoms:
             gid = base["geom"].get(name)
             if gid is None:
                 gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)

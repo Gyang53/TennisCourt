@@ -995,6 +995,9 @@ def main() -> None:
     ap.add_argument("--detector", type=Path, default=None,
                     help="--stereo only: learned detector checkpoint "
                          "(default: colour threshold)")
+    ap.add_argument("--dr-keep-ball", action="store_true",
+                    help="with --dr-eval: randomise backgrounds/lighting but "
+                         "keep the ball colour fixed (detector test)")
     ap.add_argument("--det-hsv", action="store_true",
                     help="--stereo only: hue/saturation threshold instead of the "
                          "RGB one (robust to brightness/contrast/gamma shifts)")
@@ -1121,7 +1124,11 @@ def main() -> None:
     if args.dr_eval is not None:
         from dr import DomainRand
 
+        dr_geoms = (("court", "ground", "far_wall_low", "far_wall_high",
+                     "side_wall_py", "side_wall_ny")
+                    if getattr(args, 'dr_keep_ball', False) else None)
         dr = DomainRand(int(args.dr_eval), strength=args.dr_strength,
+                        geoms=dr_geoms,
                         camera=not args.dr_photo_only)
         dr.resample()
         source.dr = dr
