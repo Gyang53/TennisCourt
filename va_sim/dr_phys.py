@@ -204,12 +204,8 @@ def inject_physics_dr(cfg: Any, seed: int, strength: float = 1.0) -> None:
             "shared_random": True,
         },
     )
-    events.dr_pd_gains = _event(
-        "unilab.envs.mdp.pd_gains",
-        {
-            "asset_cfg": _asset("robot"),
-            "kp_range": _band(GAIN_FRACTION, strength),
-            "kd_range": _band(GAIN_FRACTION, strength),
-            "operation": "scale",
-        },
-    )
+    # dr_pd_gains removed: pd_gains rewrites the drive gains from the
+    # declared defaults (bind_actuator_gain_write), not the current model
+    # values -- it corrupts the actuation even at strength 0 (measured:
+    # teacher 1/8 with only this term at strength 0). Mass/friction/damping
+    # randomisation above is unaffected.

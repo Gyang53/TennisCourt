@@ -665,7 +665,8 @@ class StereoSource(ActionSource):
     T = H = W = None
 
     def __init__(self, act_cfg, max_depth: float = 30.0, detector: Path | None = None,
-                 det_mode: str = "rgb", motion_tau: float = 15.0):
+                 det_mode: str = "rgb", motion_tau: float = 15.0,
+                 diag: bool = False):
         import detect as det
         import goals as gs
 
@@ -692,6 +693,12 @@ class StereoSource(ActionSource):
         self.learn_mod = None
         self.learn_meta = None
         self.learn_sigma = float(self.det.SIGMA_PX)
+        # per-row/step diagnostics (--diag-out only); survives per-batch attach
+        self.diag = bool(diag)
+        self.diag_rows = []
+        self.diag_batch = -1
+        self.step_i = 0
+        self.serve_y = None
         if detector is not None:
             from detector import det as learned_mod
 
@@ -742,6 +749,9 @@ class StereoSource(ActionSource):
         self.goal_t = np.full(n, np.inf, dtype=np.float64)
         self.goal_valid = np.zeros(n, dtype=bool)
         self.trackers = [self.det.BallTracker(flight=self.flight) for _ in range(n)]
+        if self.diag:
+            self.diag_batch += 1
+            self.step_i = 0
         if self.det_mode == "motion":
             shape = (n, int(self.det.CROP[1] - self.det.CROP[0]), int(self.det.W), 3)
             self.prev_l = np.empty(shape, dtype=np.uint8)
@@ -762,8 +772,24 @@ class StereoSource(ActionSource):
         obs = state.obs["obs"][:, :12].detach().cpu().numpy()
         yaw = np.arctan2(obs[:, 4], obs[:, 5])
         robot_xy = self.gs.HOME + 5.0 * obs[:, 0:2]
-        true_ball, _ = met._ball(env)
+        true_ball, true_vel = met._ball(env)
         true_np = true_ball.detach().cpu().numpy()
+        diag, step = self.diag, self.step_i
+        priv = priv_ok = None
+        if diag:
+            true_vel_np = true_vel.detach().cpu().numpy()
+            # privileged reference: the teacher's prediction on the true ball
+            # state at this step, same band as the tracker
+            n_all = left.shape[0]
+            priv = np.full((n_all, 3), np.nan)
+            priv_ok = np.zeros(n_all, dtype=bool)
+            rows = np.flatnonzero(active)
+            if rows.size:
+                t_priv, ok_priv = ot.predict_targets(
+                    true_np[rows], true_vel_np[rows], self.age[rows],
+                    self.flight, band=self.band)
+                priv[rows] = t_priv
+                priv_ok[rows] = ok_priv
         for row in range(left.shape[0]):
             if not active[row]:
                 continue
@@ -782,30 +808,66 @@ class StereoSource(ActionSource):
             tracker.predict(self.age[row])
             tri = (self.det.triangulate((d_l, d_r), robot_xy[row], yaw[row])
                    if d_l is not None and d_r is not None else None)
+            depth = float("nan")
+            tri_ok = False
+            upd = -1                  # -1: no update attempted
+            seeded = False
             if tri is not None and tri[1] < self.max_depth:
                 p, depth, R_wc = tri
+                depth = float(depth)
+                tri_ok = True
                 if tracker.pos is None:
                     tracker.reset(p, np.zeros(3), self.age[row], pos_var=0.3,
                                   vel_var=25.0)
+                    seeded = True
                 else:
-                    tracker.update(p, self.det.measurement_cov(
-                        depth, R_wc, sigma_px=self.learn_sigma))
+                    upd = 1 if tracker.update(p, self.det.measurement_cov(
+                        depth, R_wc, sigma_px=self.learn_sigma)) else 0
                 self.seen += 1
                 if tracker.pos is not None:
                     err = float(np.linalg.norm(tracker.pos - true_np[row]))
                     self.err.append((float(depth), err))
             else:
                 self.missed += 1
-            if tracker.pos is None:
-                continue
-            targets, ok = ot.predict_targets(tracker.pos[None], tracker.vel[None],
-                                             self.age[row:row + 1], self.flight,
-                                             band=self.band)
-            if not ok[0]:
-                continue
-            self.goal[row] = np.clip(targets[0, :2], -self.safe, self.safe)
-            self.goal_t[row] = targets[0, 2]
-            self.goal_valid[row] = True
+            pred = np.full(3, np.nan)
+            pred_ok = False
+            if tracker.pos is not None:
+                targets, ok = ot.predict_targets(tracker.pos[None], tracker.vel[None],
+                                                 self.age[row:row + 1], self.flight,
+                                                 band=self.band)
+                if ok[0]:
+                    self.goal[row] = np.clip(targets[0, :2], -self.safe, self.safe)
+                    self.goal_t[row] = targets[0, 2]
+                    self.goal_valid[row] = True
+                    pred = targets[0]
+                    pred_ok = True
+            if diag:
+                cam, _ = self.det.camera_pose(robot_xy[row], yaw[row], 0.0)
+                trk = tracker.pos
+                trkv = tracker.vel
+                self.diag_rows.append({
+                    "batch": self.diag_batch, "step": int(step), "row": int(row),
+                    "serve_y": (float(self.serve_y[row])
+                                if self.serve_y is not None else float("nan")),
+                    "age": float(self.age[row]),
+                    "true_depth": float(np.linalg.norm(true_np[row] - cam)),
+                    "depth": depth,
+                    "det_l": d_l is not None, "det_r": d_r is not None,
+                    "tri_ok": tri_ok, "upd": int(upd), "seeded": seeded,
+                    "upd_d2": float(tracker.last_d2) if upd >= 0 else float("nan"),
+                    "trk": (np.full(3, np.nan) if trk is None
+                            else np.array(trk, dtype=float)),
+                    "trkv": (np.full(3, np.nan) if trkv is None
+                             else np.array(trkv, dtype=float)),
+                    "true": true_np[row].astype(float).copy(),
+                    "truev": true_vel_np[row].astype(float).copy(),
+                    "pred": pred[:2].astype(float).copy(),
+                    "pred_t": float(pred[2]), "pred_ok": pred_ok,
+                    "priv": priv[row, :2].astype(float).copy(),
+                    "priv_t": float(priv[row, 2]),
+                    "priv_ok": bool(priv_ok[row]),
+                    "goal_valid": bool(self.goal_valid[row]),
+                })
         tgt = torch.as_tensor(np.nan_to_num(self.goal, nan=0.0), dtype=torch.float32,
                               device=env.device)
         tgt_t = torch.as_tensor(
@@ -823,6 +885,8 @@ class StereoSource(ActionSource):
         for row in np.flatnonzero(ended):
             self.trackers[row] = self.det.BallTracker(flight=self.flight)
             self.goal_valid[row] = False
+        if self.diag:
+            self.step_i += 1
 
     def summary(self) -> dict:
         if not self.err:
@@ -837,6 +901,36 @@ class StereoSource(ActionSource):
                 out[f"err_{lo}-{hi}m"] = float(np.median(e[m]))
                 out[f"n_{lo}-{hi}m"] = int(m.sum())
         return out
+
+    def save_diag(self, path: Path) -> None:
+        rows = self.diag_rows
+        if not rows:
+            print("[diag] no samples recorded")
+            return
+        scalars = ("batch", "step", "row", "serve_y", "age", "true_depth",
+                   "depth", "det_l", "det_r", "tri_ok", "upd", "seeded",
+                   "upd_d2", "pred_ok", "pred_t", "priv_ok", "priv_t",
+                   "goal_valid")
+        vectors = ("trk", "trkv", "true", "truev", "pred", "priv")
+        arrs = {name: np.asarray([r[name] for r in rows]) for name in scalars}
+        arrs.update({name: np.stack([r[name] for r in rows]) for name in vectors})
+        # a step is post-bounce once the true ball's vertical velocity has
+        # flipped negative->positive in its episode (the engine's first bounce)
+        post = np.zeros(len(rows), dtype=bool)
+        prev_vz, key, bounced = None, None, False
+        for i in np.lexsort((arrs["step"], arrs["row"], arrs["batch"])):
+            k = (int(arrs["batch"][i]), int(arrs["row"][i]))
+            if k != key:
+                key, prev_vz, bounced = k, None, False
+            vz = float(arrs["truev"][i, 2])
+            if prev_vz is not None and prev_vz < 0.0 <= vz:
+                bounced = True
+            post[i] = bounced
+            prev_vz = vz
+        arrs["post_bounce"] = post
+        np.savez_compressed(str(path), **arrs)
+        print(f"[diag] wrote {path} ({len(rows)} row-steps)")
+        _diag_report(arrs)
 
 
 class RandomSource(ActionSource):
@@ -868,6 +962,9 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
     try:
         env, state = make_env(cfg, override, envs)
         serve_of_row = attach(env)
+        if getattr(source, "diag", False):
+            # rows start on spawn[0..envs-1]: the initial serve of row i is i
+            source.serve_y = spawn.detach().cpu().numpy()[:envs, 1].astype(np.float64)
         source.attach(env)
         ring = (FrameRing(envs, source.T, source.H, source.W)
                 if source.visual and source.T else None)
@@ -1013,6 +1110,52 @@ def _strata(serve_y: np.ndarray, outcome: np.ndarray) -> dict:
     return report
 
 
+def _diag_report(a: dict) -> None:
+    """Per-condition table for ``--diag-out``: tracker/prediction error, rejects,
+    detector misses, split by true range and by pre/post bounce."""
+    pos_err = np.linalg.norm(a["trk"] - a["true"], axis=1)
+    vel_err = np.linalg.norm(a["trkv"] - a["truev"], axis=1)
+    tgt_err = np.linalg.norm(a["pred"] - a["priv"], axis=1)
+    pos_ok = np.isfinite(pos_err)
+    vel_ok = np.isfinite(vel_err)
+    tgt_ok = np.isfinite(tgt_err) & a["pred_ok"] & a["priv_ok"]
+    t_rem_err = np.abs(a["pred_t"] - a["priv_t"])
+    attempts = a["upd"] >= 0
+    rejected = a["upd"] == 0
+    det_miss = ~(a["det_l"] & a["det_r"])
+    n = pos_err.size
+
+    def trip(v: np.ndarray, mask: np.ndarray) -> str:
+        x = v[mask]
+        if x.size == 0:
+            return "    -  /  -  /  -  "
+        return (f"{np.median(x):5.2f}/{np.percentile(x, 90):5.2f}"
+                f"/{x.mean():5.2f}")
+
+    print(f"[diag] {n} row-steps, attempts {int(attempts.sum())}, "
+          f"rejected {int(rejected.sum())}, seeded {int(a['seeded'].sum())}, "
+          f"target t_rem err median "
+          f"{np.median(t_rem_err[tgt_ok]) if tgt_ok.any() else float('nan'):.2f} s")
+    print(f"  {'subset':12s} {'n':>5s}  {'pos_err med/p90/mean':21s} "
+          f"{'vel_err med/p90/mean':21s} {'tgt_err med/p90/mean':21s} "
+          f"{'rej%':>5s} {'miss%':>5s}")
+
+    def line(tag: str, mask: np.ndarray) -> None:
+        cnt = int(mask.sum())
+        att = attempts[mask]
+        rej = 100.0 * rejected[mask].sum() / att.sum() if att.sum() else float("nan")
+        miss = 100.0 * det_miss[mask].mean() if cnt else float("nan")
+        print(f"  {tag:12s} {cnt:5d}  {trip(pos_err, mask & pos_ok)}  "
+              f"{trip(vel_err, mask & vel_ok)}  {trip(tgt_err, mask & tgt_ok)}  "
+              f"{rej:5.0f} {miss:5.0f}")
+
+    line("all", np.ones(n, dtype=bool))
+    for lo, hi in ((0, 8), (8, 15), (15, 30)):
+        line(f"{lo}-{hi}m", (a["true_depth"] >= lo) & (a["true_depth"] < hi))
+    line("pre-bounce", ~a["post_bounce"])
+    line("post-bounce", a["post_bounce"])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1040,6 +1183,9 @@ def main() -> None:
     ap.add_argument("--motion-tau", type=float, default=15.0,
                     help="--det motion only: per-pixel mean |cur-prev| threshold "
                          "on the 0-255 bands")
+    ap.add_argument("--diag-out", type=Path, default=None,
+                    help="--stereo only: per-step tracker/prediction diagnostics "
+                         "(npz + summary; default off)")
     mode.add_argument("--random", action="store_true",
                       help="uniform random actions through the visual pipeline")
     ap.add_argument("--envs", type=int, default=8, help="rows per batch (one serve each)")
@@ -1096,10 +1242,14 @@ def main() -> None:
         sys.exit("--det applies to --stereo only.")
     if args.det == "motion" and (args.detector is not None or args.det_hsv):
         sys.exit("--det motion excludes --detector and --det-hsv.")
+    if args.diag_out is not None and not args.stereo:
+        sys.exit("--diag-out applies to --stereo only.")
     det_mode = "hsv" if args.det_hsv else args.det
     # Physics DR is on with --dr-phys alone, or implied by --dr-eval SEED (the
     # held-out seed drives both the visual and the physics draws).
-    phys_dr = bool(args.dr_phys or args.dr_eval is not None)
+    # --dr-photo-only is an appearance-only test: no physics DR coupling
+    phys_dr = bool(args.dr_phys or (args.dr_eval is not None
+                                  and not args.dr_photo_only))
     phys_seed = int(args.dr_eval) if args.dr_eval is not None else int(args.cfg_seed)
     phys_strength = float(args.dr_phys_strength)
     phys = dict(phys_dr=phys_dr, phys_seed=phys_seed, phys_strength=phys_strength)
@@ -1130,7 +1280,8 @@ def main() -> None:
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
                                                    args.serve_speed, **phys)
         source = StereoSource(act_cfg, detector=args.detector,
-                              det_mode=det_mode, motion_tau=args.motion_tau)
+                              det_mode=det_mode, motion_tau=args.motion_tau,
+                              diag=args.diag_out is not None)
         mode_name = "stereo"
     elif args.random:
         label = args.label or "random"
@@ -1259,6 +1410,8 @@ def main() -> None:
     if stage is not None:
         print(f"  staged frames {stage['shape']} {stage['dtype']} "
               f"range [{stage['min']:.3f}, {stage['max']:.3f}]")
+    if args.diag_out is not None:
+        source.save_diag(args.diag_out)
     wall = time.perf_counter() - started
     print(f"elapsed {wall:.1f}s")
 

@@ -330,6 +330,7 @@ class BallTracker:
         self.last_t = None
         self.prev_p = None
         self.prev_t = None
+        self.last_d2 = float("nan")    # last innovation distance (diag only)
 
     def reset(self, p, v, t: float, pos_var=0.05, vel_var=1.0):
         self.x = np.concatenate([np.asarray(p, float), np.asarray(v, float)])
@@ -384,7 +385,8 @@ class BallTracker:
             Sinv = np.linalg.inv(S)
         except np.linalg.LinAlgError:
             return False
-        if float(y @ Sinv @ y) > gate:
+        self.last_d2 = float(y @ Sinv @ y)
+        if self.last_d2 > gate:
             # the table bounce (velocity jump) or a mismatched blob: re-seed the
             # position and let the velocity re-converge from the next frames
             v = self.x[3:]
