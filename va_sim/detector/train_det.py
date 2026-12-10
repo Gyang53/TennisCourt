@@ -56,13 +56,24 @@ def parse_args() -> argparse.Namespace:
                     help="Gaussian target sigma [heatmap cells]")
     ap.add_argument("--out", type=Path, default=None,
                     help="checkpoint path (default <data>/detector.pt)")
+    ap.add_argument("--max-episodes", type=int, default=0,
+                    help="randomly subsample this many episodes when the full "
+                         "set does not fit in RAM (0 = all; decompressed scale-2 "
+                         "episodes are ~90 MB each)")
     return ap.parse_args()
 
 
-def load_dataset(data: Path):
+def load_dataset(data: Path, max_episodes: int = 0, seed: int = 0):
     meta = json.loads((data / "meta.json").read_text())
+    paths = sorted(data.glob("ep_*.npz"))
+    if max_episodes and len(paths) > max_episodes:
+        pick = np.random.default_rng(seed).choice(len(paths), max_episodes,
+                                                  replace=False)
+        paths = [paths[i] for i in sorted(pick)]
+        print(f"  subsampled {max_episodes}/{len(list(data.glob('ep_*.npz')))} episodes "
+              f"(seed {seed})")
     episodes = []
-    for path in sorted(data.glob("ep_*.npz")):
+    for path in paths:
         with np.load(path) as z:
             episodes.append({k: z[k] for k in ("left", "right", "u", "v", "vis")})
     if not episodes:
@@ -210,7 +221,7 @@ def main() -> None:
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
     data = Path(args.data)
-    meta, episodes = load_dataset(data)
+    meta, episodes = load_dataset(data, args.max_episodes, args.seed)
     stored_h, stored_w = meta["stored_hw"]
     in_hw = (int(stored_h), int(stored_w))
     scale = float(meta["scale"])
@@ -323,6 +334,7 @@ def main() -> None:
     }
     out = Path(args.out) if args.out is not None else data / "detector.pt"
     state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": state, "meta": ck_meta}, out)
     print(f"  wrote {out}")
 

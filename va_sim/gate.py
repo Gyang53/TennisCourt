@@ -48,7 +48,11 @@ def run_eval(extra: list[str], label: str, read_label: str) -> dict:
     cmd = [PY, str(EVAL), "--radius", str(args.radius_rad), "--serve-speed",
            *[str(v) for v in args.speed], "--label", label, *extra]
     subprocess.run(cmd, check=True, cwd=REPO)
-    return json.loads((RUNS / f"eval_{read_label}.json").read_text())
+    for name in (read_label, label):   # some eval branches append _scene<seed>
+        path = RUNS / f"eval_{name}.json"
+        if path.exists():
+            return json.loads(path.read_text())
+    sys.exit(f"eval wrote no result json for label {label!r}")
 
 
 def main() -> None:
@@ -60,7 +64,7 @@ def main() -> None:
     if args.vrl is not None:
         base += ["--vrl", str(args.vrl)]
     if args.detector is not None:
-        base += ["--detector", str(args.detector)]
+        base += ["--stereo", "--detector", str(args.detector)]
     args.radius_rad = args.radius
     args.speed = args.serve_speed
     model = args.vrl or args.detector
