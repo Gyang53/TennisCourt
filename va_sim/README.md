@@ -525,3 +525,61 @@ lr 1e-4 + 教师先验 2.0,170 轮,12–16 档)。训练内累计 67.1%,无塌�
 复现:`train_vrl.py --init va_sim/runs/vrl_dr/ppo.pt --dr --scene-dr --scene-dr-every 50 \
 --scene-seed 11 ...`;评测 `--scene-eval <held-out-seed>`。
 注意:变体墙 x∈[13.5,15.0](在发球生成点之后,修复了 P1 重叠);20% 无墙变体保留干净场景。
+
+## 里程碑 R:学习检测器 v2 —— 时序输入 + 场景 DR + 背景负样本(2026-12-10)
+
+v1(val 2.2 px)闭环只有 4/8 / 2/8:无负样本时检测器在墙/杂物上高置信误检,单帧误检又触发
+`BallTracker` 的大 innovation 重播种,把 EKF 带飞。v2 的改动(全部在 `va_sim/detector/` 与
+`eval_va.StereoSource`,不碰评分/VRL/`model.py`):
+
+- **输入 6 通道**:当前 RGB + 与上一采样帧的有符号帧差;`blob_learned` 保持
+  `(u, v_band, conf)`,checkpoint meta 记录 `input_mode/scale/mean/std/sigma`。
+- **背景负样本**:两视图都看不到球的采样帧按 `--neg-stride 4` 存为 `vis=False` 的零热图目标,
+  训练时压掉墙/杂物响应。
+- **teacher 闭环采集**(`--drive teacher`,现为默认):零动作的 v1 数据只有"原地视角",时序帧差
+  在部署机器人移动时分布完全不同;让特权教师驾驶后,正/负样本覆盖了部署时的相机运动。
+- **场景 DR 采集**(`--scene-dr SEED --scene-every K`):cycle = episode_index // K,环境与
+  StereoCam 都编译到变体 XML。
+- **EKF 量测噪声用鲁棒 σ**(1.4826·MAD,而非被远场离群点抬高的均值) + **距离连续性门**
+  (量测距离偏离预测 > max(1 m, 5σ_depth) 时拒收,避免误检重播种)。
+- **GPU 训练**:`train_det.py` 全程 CUDA(确定性 cuDNN 设置,闭环可复现);
+  `blob_learned` 在 CUDA 上推理。
+
+| 32 局冒烟(16 eps/2 变体,3 epochs) | 值 |
+|---|---|
+| 采集(scale 2, teacher) | 16 eps / 802 行 / 739+739 标签 / 63 负样本 / 128 MB / 33 s / 2.0 GB RSS |
+| 训练 | 3 epochs,37 s/epoch(RTX 5060,batch 8);val 27.8 px 均值 / **2.17 px 中位**,conf 0.62,neg conf 0.40,σ 1.82 px |
+| 闭环 scene 5(训练过) | **6/8**;3D 跟踪误差中位 0.049 m(0–8 m 0.021 m) |
+| 闭环 scene 9(held-out) | **7/8**;3D 跟踪误差中位 0.041 m(0–8 m 0.025 m) |
+| 参考 | teacher(特权)8/8;颜色阈值在 scene 5 为 0/8 |
+
+`--scale`:scale 2(960×320)16 eps 采集 33 s / 2.0 GB / 143 MB,3 epochs 训练 ~2 min;
+scale 4(480×160)采集 21 s / 1.3 GB / 63 MB,训练快 4 倍,但闭环精度不足(val 中位 ~2.7 px,
+误检更多)。选 scale 2。训练/推理均 CUDA:训练 batch 8 为 6.6 it/s vs CPU 0.5 it/s(12.9×);
+`blob_learned` 960×320 6ch 单帧 21.6 ms(CUDA,含降采样/差分/H2D) vs 102 ms(CPU)。
+
+**全量命令**(600–1000 局;每 8 局换一个场景变体,seed 5 的 variant 0.. 全部进训练,held-out 用
+`--scene-eval 9`;不启用球色/光照 DR,球色固定):
+
+```bash
+# 600 eps ≈ 4.8 GB、~20 min;1000 eps ≈ 8 GB、~35 min 采集
+PYTHONNOUSERSITE=1 MUJOCO_GL=egl python va_sim/detector/collect_det.py \
+  --episodes 600 --scene-dr 5 --scene-every 8 --out va_sim/data/det_v2_s5
+PYTHONNOUSERSITE=1 MUJOCO_GL=egl python va_sim/detector/collect_det.py \
+  --episodes 1000 --scene-dr 5 --scene-every 8 --out va_sim/data/det_v2_s5_1k
+
+# 全量训练(GPU):600 局约 15–20 min/epoch,8–12 epochs 足够(冒烟 3 epochs 已收敛)
+PYTHONNOUSERSITE=1 python va_sim/detector/train_det.py \
+  --data va_sim/data/det_v2_s5 --epochs 10 --batch 8
+
+# 闭环验收:训练变体 + held-out
+PYTHONNOUSERSITE=1 MUJOCO_GL=egl python va_sim/eval_va.py --stereo \
+  --detector va_sim/data/det_v2_s5/detector.pt --radius 0.5 --serve-speed 12 16 \
+  --batches 1 --scene-eval 5 --label detv2_s5
+PYTHONNOUSERSITE=1 MUJOCO_GL=egl python va_sim/eval_va.py --stereo \
+  --detector va_sim/data/det_v2_s5/detector.pt --radius 0.5 --serve-speed 12 16 \
+  --batches 1 --scene-eval 9 --label detv2_s9
+```
+
+注:16 局冒烟已到 6/8 与 7/8,但 8 局一档的接球裕度只有 2–6 cm,换一个训练随机种子会在
+4–7/8 间跳动(已用确定性 cuDNN 固定);全量数据的目标是把这个裕度拉开。

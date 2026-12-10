@@ -743,13 +743,18 @@ class StereoSource(ActionSource):
                             f"--detector: checkpoint {key}={cam[key]} does not match "
                             f"detect.{key}={val}")
             self.learn_sigma = float(self.learn_meta.get("sigma_px", 0.7))
+        # temporal checkpoint (RGB + frame difference): keep the previous band
+        # of each view so inference can build the diff; first frame -> zero diff
+        self.learn_temporal = (self.learn_meta is not None
+                               and int(self.learn_meta.get("in_ch", 3)) > 3)
 
-    def _blob(self, band: np.ndarray):
+    def _blob(self, band: np.ndarray, prev: np.ndarray | None = None):
         """One view's detection in full-frame ``(u, v, conf)`` or ``None``."""
         if self.learned is None:
             return self.det.blob(band, mode="hsv" if self.det_mode == "hsv" else "rgb")
         out = self.learn_mod.blob_learned(self.learned, band,
-                                          self.learn_meta["scale"])
+                                          self.learn_meta["scale"],
+                                          prev_band=prev)
         if out is None:
             return None
         u, v, conf = out
@@ -771,10 +776,18 @@ class StereoSource(ActionSource):
         self.goal_t = np.full(n, np.inf, dtype=np.float64)
         self.goal_valid = np.zeros(n, dtype=bool)
         self.trackers = [self.det.BallTracker(flight=self.flight) for _ in range(n)]
+        if self.learned is not None:
+            # consecutive range-gate rejections (see act)
+            self.range_reject = np.zeros(n, dtype=np.int64)
         if self.diag:
             self.diag_batch += 1
             self.step_i = 0
         if self.det_mode == "motion":
+            shape = (n, int(self.det.CROP[1] - self.det.CROP[0]), int(self.det.W), 3)
+            self.prev_l = np.empty(shape, dtype=np.uint8)
+            self.prev_r = np.empty(shape, dtype=np.uint8)
+            self.has_prev = np.zeros(n, dtype=bool)
+        elif self.learn_temporal:
             shape = (n, int(self.det.CROP[1] - self.det.CROP[0]), int(self.det.W), 3)
             self.prev_l = np.empty(shape, dtype=np.uint8)
             self.prev_r = np.empty(shape, dtype=np.uint8)
@@ -823,6 +836,13 @@ class StereoSource(ActionSource):
                 self.prev_l[row] = left[row]
                 self.prev_r[row] = right[row]
                 self.has_prev[row] = True
+            elif self.learn_temporal:
+                has_prev = bool(self.has_prev[row])
+                d_l = self._blob(left[row], self.prev_l[row] if has_prev else None)
+                d_r = self._blob(right[row], self.prev_r[row] if has_prev else None)
+                self.prev_l[row] = left[row]
+                self.prev_r[row] = right[row]
+                self.has_prev[row] = True
             else:
                 d_l = self._blob(left[row])
                 d_r = self._blob(right[row])
@@ -837,6 +857,30 @@ class StereoSource(ActionSource):
             if tri is not None and tri[1] < self.max_depth:
                 p, depth, R_wc = tri
                 depth = float(depth)
+                # A learned-detector false positive while the ball is out of
+                # view can jump the stereo range by metres in one 20 ms step.
+                # ``BallTracker.update`` treats a large innovation as a bounce
+                # and re-seeds on it, which destroys the track, so reject the
+                # measurement when it is far outside the filter's predicted
+                # range (5x the range sigma, at least 1 m).  After 5
+                # consecutive rejects the track is presumed lost and the next
+                # measurement is allowed to re-seed it.
+                if self.learned is not None and tracker.pos is not None:
+                    cam_o, _ = self.det.camera_pose(robot_xy[row], yaw[row], 0.0)
+                    pred_range = float(np.linalg.norm(tracker.pos - cam_o))
+                    sig_dep = (depth * depth * self.learn_sigma
+                               / (self.det.F_PX * self.det.BASELINE))
+                    bound = max(1.0, 5.0 * sig_dep)
+                    if (abs(depth - pred_range) > bound
+                            and self.range_reject[row] < 5):
+                        self.range_reject[row] += 1
+                        tri = None
+                    else:
+                        self.range_reject[row] = 0
+            if tri is not None and tri[1] < self.max_depth:
+                p, depth, R_wc = tri
+                depth = float(depth)
+                self.range_reject[row] = 0
                 tri_ok = True
                 if tracker.pos is None:
                     tracker.reset(p, np.zeros(3), self.age[row], pos_var=0.3,
@@ -875,6 +919,12 @@ class StereoSource(ActionSource):
                     "true_depth": float(np.linalg.norm(true_np[row] - cam)),
                     "depth": depth,
                     "det_l": d_l is not None, "det_r": d_r is not None,
+                    "det_lu": (float(d_l[0]) if d_l is not None else float("nan")),
+                    "det_lv": (float(d_l[1]) if d_l is not None else float("nan")),
+                    "det_lc": (float(d_l[2]) if d_l is not None else float("nan")),
+                    "det_ru": (float(d_r[0]) if d_r is not None else float("nan")),
+                    "det_rv": (float(d_r[1]) if d_r is not None else float("nan")),
+                    "det_rc": (float(d_r[2]) if d_r is not None else float("nan")),
                     "tri_ok": tri_ok, "upd": int(upd), "seeded": seeded,
                     "upd_d2": float(tracker.last_d2) if upd >= 0 else float("nan"),
                     "trk": (np.full(3, np.nan) if trk is None
@@ -902,6 +952,8 @@ class StereoSource(ActionSource):
     def after_step(self, ended) -> None:
         self.age[ended] = 0.0
         self.age += self.dt
+        if self.learned is not None:
+            self.range_reject[ended] = 0
         if self.has_prev is not None:
             self.has_prev[ended] = False
         for row in np.flatnonzero(ended):
@@ -930,7 +982,8 @@ class StereoSource(ActionSource):
             print("[diag] no samples recorded")
             return
         scalars = ("batch", "step", "row", "serve_y", "age", "true_depth",
-                   "depth", "det_l", "det_r", "tri_ok", "upd", "seeded",
+                   "depth", "det_l", "det_r", "det_lu", "det_lv", "det_lc",
+                   "det_ru", "det_rv", "det_rc", "tri_ok", "upd", "seeded",
                    "upd_d2", "pred_ok", "pred_t", "priv_ok", "priv_t",
                    "goal_valid")
         vectors = ("trk", "trkv", "true", "truev", "pred", "priv")

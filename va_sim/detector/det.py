@@ -45,6 +45,22 @@ import detect as geom  # noqa: E402
 STRIDES = (1, 1, 1, 2)
 SIGMA_CELLS = 1.5          # Gaussian target sigma [heatmap cells]
 CONF_THRESH = 0.25         # default confidence gate (overridable in the ckpt)
+#: temporal input: current RGB + signed difference to the previous sampled
+#: frame (6 channels).  Static background cancels, the ball does not, which is
+#: what carries the detector across scene/appearance changes.
+INPUT_MODE = "curdiff"
+INPUT_CHANNELS = 6
+#: inference device chosen by ``load``: CUDA when present (measured 21.6 ms vs
+#: 102 ms per 960x320 6-channel frame through ``blob_learned`` on the RTX 5060).
+INFER_DEVICE = None
+
+
+def default_infer_device() -> torch.device:
+    """Single-frame inference device (CUDA if available, else CPU)."""
+    global INFER_DEVICE
+    if INFER_DEVICE is None:
+        INFER_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return INFER_DEVICE
 
 
 # ------------------------------------------------------------------ geometry
@@ -58,6 +74,16 @@ def project_band(p, robot_xy, yaw: float, lateral: float):
     u = float(geom.CX + geom.F_PX * d[0] / s)
     v = float(geom.CY - geom.F_PX * d[1] / s)
     return u, v - geom.CROP[0], s
+
+
+def frame_diff(cur: np.ndarray, prev: np.ndarray) -> np.ndarray:
+    """Signed ``cur - prev`` of two ``(H, W, 3)`` uint8 bands, scaled to [-1, 1].
+
+    Signed rather than absolute: the leading/trailing edges of a moving ball
+    get opposite signs, which also encodes the direction of travel.
+    """
+    d = cur.astype(np.int16) - prev.astype(np.int16)
+    return d.astype(np.float32) / 255.0
 
 
 def downsample(band: np.ndarray, scale: int) -> np.ndarray:
@@ -85,12 +111,13 @@ def downsample(band: np.ndarray, scale: int) -> np.ndarray:
 
 # --------------------------------------------------------------------- model
 class BallHeatNet(nn.Module):
-    """Small heatmap CNN: band -> one logit map (see ``STRIDES``)."""
+    """Small heatmap CNN: band (RGB, or RGB+frame-diff) -> one logit map."""
 
-    def __init__(self, channels=(16, 32, 64, 64), strides=STRIDES):
+    def __init__(self, channels=(16, 32, 64, 64), strides=STRIDES,
+                 in_ch: int = INPUT_CHANNELS):
         super().__init__()
         blocks = []
-        cin = 3
+        cin = int(in_ch)
         for cout, stride in zip(channels, strides):
             blocks.append(nn.Conv2d(cin, cout, 3, stride=stride, padding=1))
             blocks.append(nn.ReLU(inplace=True))
@@ -103,7 +130,7 @@ class BallHeatNet(nn.Module):
         return self.head(self.body(x))
 
 
-def soft_argmax(heat: torch.Tensor, radius: int = 3):
+def soft_argmax(heat: torch.Tensor, radius: int = 4):
     """``(B, 1, Gh, Gw)`` logits -> cell-index ``(x, y)`` + peak probability.
 
     The centroid is taken in a ``(2*radius+1)^2`` window around the argmax
@@ -111,6 +138,11 @@ def soft_argmax(heat: torch.Tensor, radius: int = 3):
     small probabilities that biases a global centroid by several cells on this
     highly unbalanced target.  The windowed first moment is the sub-pixel
     refinement of the peak and is stable for the mid/far ball.
+
+    Radius 4 (9x9 cells) measured best on the v2 stereo-band val split in a
+    controlled comparison: robust sigma 1.65 px / median 2.08 px vs 1.82 / 2.21
+    at radius 3.  It is still local (24x24 input px at ``--scale 2``), so the
+    background tail stays out.
     """
     b, _, gh, gw = heat.shape
     p = torch.sigmoid(heat)
@@ -123,8 +155,8 @@ def soft_argmax(heat: torch.Tensor, radius: int = 3):
         y0, y1 = max(0, int(ay[row]) - radius), min(gh, int(ay[row]) + radius + 1)
         x0, x1 = max(0, int(ax[row]) - radius), min(gw, int(ax[row]) + radius + 1)
         win = p[row, 0, y0:y1, x0:x1]
-        yy = torch.arange(y0, y1, dtype=p.dtype).view(-1, 1)
-        xx = torch.arange(x0, x1, dtype=p.dtype).view(1, -1)
+        yy = torch.arange(y0, y1, dtype=p.dtype, device=p.device).view(-1, 1)
+        xx = torch.arange(x0, x1, dtype=p.dtype, device=p.device).view(1, -1)
         s = win.sum().clamp_min(1e-9)
         ys.append((win * yy).sum() / s)
         xs.append((win * xx).sum() / s)
@@ -133,23 +165,45 @@ def soft_argmax(heat: torch.Tensor, radius: int = 3):
 
 
 def blob_learned(model: BallHeatNet, band_uint8: np.ndarray, scale: int,
-                 conf_thresh: float | None = None):
+                 prev_band: np.ndarray | None = None,
+                 conf_thresh: float | None = None,
+                 device: torch.device | str | None = None):
     """Run the detector on a full-resolution ``(H, W, 3)`` band.
 
-    Returns ``(u, v_band, conf)`` in full-band pixel coordinates, or ``None``
-    when the peak confidence is below the checkpoint's gate.
+    ``prev_band`` is the same view's previous *sampled* frame (``None`` on the
+    first frame of an episode, which builds a zero difference).  Checkpoints
+    with ``meta["input_mode"] == "curdiff"`` consume RGB + signed diff.
+    ``device`` defaults to the model's own device (``load`` places it on GPU
+    when available).  Returns ``(u, v_band, conf)`` in full-band pixel
+    coordinates, or ``None`` when the peak confidence is below the gate.
     """
     meta = model.meta
+    dev = torch.device(device) if device is not None else next(model.parameters()).device
+    in_ch = int(meta.get("in_ch", 3))
     x = downsample(band_uint8, scale) if int(scale) > 1 else band_uint8
     in_h, in_w = meta["in_hw"]
     if x.shape[0] != in_h or x.shape[1] != in_w:
         raise ValueError(f"band downsampled to {x.shape[1]}x{x.shape[0]}, "
                          f"checkpoint expects {in_w}x{in_h}")
-    mean = torch.as_tensor(meta["mean"], dtype=torch.float32).view(1, 3, 1, 1)
-    std = torch.as_tensor(meta["std"], dtype=torch.float32).view(1, 3, 1, 1)
-    t = torch.from_numpy(np.ascontiguousarray(x).copy()).permute(2, 0, 1)
-    t = t.to(torch.float32).div_(255.0).unsqueeze(0)
-    t = (t - mean) / std
+    mean = torch.as_tensor(meta["mean"], dtype=torch.float32).view(1, -1, 1, 1)
+    std = torch.as_tensor(meta["std"], dtype=torch.float32).view(1, -1, 1, 1)
+    cur = torch.from_numpy(np.ascontiguousarray(x).copy()).permute(2, 0, 1)
+    cur = cur.to(torch.float32).div_(255.0)
+    if in_ch == 3:
+        t = ((cur.unsqueeze(0) - mean) / std)
+    else:
+        if in_ch != 6:
+            raise ValueError(f"checkpoint in_ch={in_ch} is not 3 or 6")
+        if prev_band is None:
+            diff = torch.zeros_like(cur)
+        else:
+            p = downsample(prev_band, scale) if int(scale) > 1 else prev_band
+            if p.shape != x.shape:
+                raise ValueError(f"previous band {p.shape} != current {x.shape}")
+            diff = torch.from_numpy(frame_diff(x, p)).permute(2, 0, 1)
+        t = torch.cat([cur, diff], dim=0).unsqueeze(0)
+        t = (t - mean) / std
+    t = t.to(dev)
     was_training = model.training
     model.eval()
     with torch.no_grad():
@@ -219,7 +273,8 @@ def load(path) -> BallHeatNet:
     if not isinstance(meta, dict) or "in_hw" not in meta:
         raise ValueError(f"{path}: checkpoint meta missing 'in_hw'")
     model = BallHeatNet(meta.get("channels", (16, 32, 64, 64)),
-                        meta.get("strides", STRIDES))
+                        meta.get("strides", STRIDES),
+                        in_ch=int(meta.get("in_ch", 3)))
     model.load_state_dict(ck["model"])
     model.meta = meta
-    return model.eval()
+    return model.eval().to(default_infer_device())
