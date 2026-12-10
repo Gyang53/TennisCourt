@@ -227,6 +227,14 @@ def main() -> None:
                          "joint damping/frictionloss and drive gains (default off)")
     ap.add_argument("--dr-phys-strength", type=float, default=1.0,
                     help="physics-DR strength (0 = no-op, 1 = full bands)")
+    ap.add_argument("--scene-dr", action="store_true",
+                    help="scene-level DR: regenerate skybox/court/ground/backdrop/"
+                         "clutter every --scene-dr-every iterations and rebuild the "
+                         "env + cameras on the variant (default off)")
+    ap.add_argument("--scene-dr-every", type=int, default=50,
+                    help="iterations between scene variants (default 50)")
+    ap.add_argument("--scene-seed", type=int, default=11,
+                    help="scene-variant seed (default 11)")
     ap.add_argument("--timebox", type=float, default=1200.0)
     ap.add_argument("--out", type=Path, default=RUNS / "vrl/ppo.pt")
     ap.add_argument("--T", type=int, default=DEFAULT_T)
@@ -244,6 +252,8 @@ def main() -> None:
                   flush=True)
         print(f"[vrl] terminal-bc weight mult={args.terminal_bc_mult} "
               f"dist={args.terminal_dist} m", flush=True)
+    if args.scene_dr and args.scene_dr_every < 1:
+        ap.error("--scene-dr-every must be >= 1")
 
     import eval_va as ev
 
@@ -258,8 +268,6 @@ def main() -> None:
     if args.dr_phys:
         print(f"[vrl] physics DR seed={args.dr_seed} "
               f"strength={args.dr_phys_strength}", flush=True)
-    camera = ev.VACam(env, args.height, args.width) if args.obs == "pixels" else None
-    ring = ev.FrameRing(args.envs, args.T, args.height, args.width) if camera else None
     meta = {
         "T": args.T, "H": args.height, "W": args.width, "state_dim": 12,
         "action_dim": 3, "obs": args.obs, "stem": STEM_POOL, "hidden": 256,
@@ -268,34 +276,48 @@ def main() -> None:
         "serve_speed": [float(v) for v in params.speed_range],
         "radius": float(params.radius), "task": ev.TASK,
     }
-    far_cam = None
-    band_h = band_w = 0
-    if meta["far"]:
-        far_cam = ev.FarCam(env, height=args.far_height, width=args.far_width, pool=1)
-        # the band height must divide the storage pool (427 is odd at 720p)
-        h_raw = far_cam.crop[1] - far_cam.crop[0]
-        h_even = h_raw - h_raw % args.far_pool2
-        far_cam.crop = (far_cam.crop[1] - h_even, far_cam.crop[1])
-        far_cam.h = h_even
-        far_cam.ph = h_even // far_cam.pool
-        band_h = h_even // args.far_pool2
-        band_w = far_cam.w // args.far_pool2
-        meta["far_h"], meta["far_w"] = int(band_h), int(band_w)
-        meta["far_crop"] = [int(far_cam.crop[0]), int(far_cam.crop[1])]
-        print(f"[vrl] far band rows {far_cam.crop} -> {band_h}x{band_w} "
-              f"(ball {1559*0.067/20:.1f}px @20m before the {args.far_pool2}x pool)",
-              flush=True)
     dr = None
     if args.dr:
         from dr import DomainRand
 
         dr = DomainRand(args.dr_seed, strength=args.dr_strength)
-        if camera is not None:
-            camera.dr = dr
-        if far_cam is not None:
-            far_cam.dr = dr
         print(f"[vrl] domain randomisation seed={args.dr_seed} "
               f"strength={args.dr_strength}", flush=True)
+
+    def make_cams(dev_env):
+        """VACam (+ far band) on ``dev_env``, reshaped for the storage pool.
+
+        Updates ``meta``'s far geometry so a scene rebuild keeps the checkpoint
+        contract; ``band == (0, 0)`` without the far stream.
+        """
+        cam = ev.VACam(dev_env, args.height, args.width) if args.obs == "pixels" else None
+        far = None
+        band = (0, 0)
+        if meta["far"]:
+            far = ev.FarCam(dev_env, height=args.far_height, width=args.far_width, pool=1)
+            # the band height must divide the storage pool (427 is odd at 720p)
+            h_raw = far.crop[1] - far.crop[0]
+            h_even = h_raw - h_raw % args.far_pool2
+            far.crop = (far.crop[1] - h_even, far.crop[1])
+            far.h = h_even
+            far.ph = h_even // far.pool
+            band = (h_even // args.far_pool2, far.w // args.far_pool2)
+            meta["far_h"], meta["far_w"] = int(band[0]), int(band[1])
+            meta["far_crop"] = [int(far.crop[0]), int(far.crop[1])]
+        if dr is not None:
+            if cam is not None:
+                cam.dr = dr
+            if far is not None:
+                far.dr = dr
+        return cam, far, band
+
+    camera, far_cam, (band_h, band_w) = make_cams(env)
+    ring = (ev.FrameRing(args.envs, args.T, args.height, args.width)
+            if camera is not None else None)
+    if far_cam is not None:
+        print(f"[vrl] far band rows {far_cam.crop} -> {band_h}x{band_w} "
+              f"(ball {1559*0.067/20:.1f}px @20m before the {args.far_pool2}x pool)",
+              flush=True)
     teacher = None
     if args.bc_weight > 0.0:
         teacher = ev.TeacherSource(act_cfg)
@@ -308,6 +330,39 @@ def main() -> None:
               f"unexpected={list(unexpected)}", flush=True)
     opt = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
+    scene_rand = None
+    scene_cycle = 0
+    if args.scene_dr:
+        from dr_scene import SceneRand
+
+        scene_rand = SceneRand(args.scene_seed)
+
+    def load_scene(cycle):
+        """Rebuild env + cameras on ``scene_rand``'s variant for ``cycle``.
+
+        The policy/optimiser are untouched; ``make_env`` bootstraps the reset
+        and zeroes the episode counters, so the fresh env starts untruncated.
+        """
+        nonlocal env, state, camera, ring, far_cam, band_h, band_w
+        nonlocal cfg, override, params, act_cfg
+        variant = scene_rand.variant(cycle)
+        if far_cam is not None:
+            far_cam.close()
+        if camera is not None:
+            camera.close()
+        env.close()
+        cfg, override, params, act_cfg = ev.build_cfg(
+            args.seed, args.radius, args.serve_speed, phys_dr=args.dr_phys,
+            phys_seed=args.dr_seed, phys_strength=args.dr_phys_strength,
+            scene_file=variant["path"])
+        env, state = ev.make_env(cfg, override, args.envs)
+        camera, far_cam, (band_h, band_w) = make_cams(env)
+        ring = (ev.FrameRing(args.envs, args.T, args.height, args.width)
+                if camera is not None else None)
+        if teacher is not None:
+            teacher.attach(env)
+        print(f"[vrl] scene cycle {cycle}: {variant['desc']}", flush=True)
+
     caught = played = 0
     ep_returns = []
     started = time.perf_counter()
@@ -316,6 +371,9 @@ def main() -> None:
         if time.perf_counter() - started > args.timebox:
             print(f"[vrl] timebox {args.timebox:.0f}s at iteration {it}", flush=True)
             break
+        if scene_rand is not None and it % args.scene_dr_every == 0:
+            load_scene(scene_cycle)
+            scene_cycle += 1
         if dr is not None:
             dr.resample()
         frames, propris, actions, logps, values, rewards, dones, priors = \

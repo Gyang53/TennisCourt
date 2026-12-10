@@ -71,6 +71,8 @@ sys.path.insert(0, str(REPO / "va_sim"))
 RUNS = Path(__file__).resolve().parent / "runs"
 
 TASK = "tc_catch_wheel_narrow/mujoco"
+BASE_SCENE = REPO / "assets/tennis_catch_wheel/scene_wheel.xml"
+_SCENE_FILE: Path | None = None
 # v2 serve tier; the aim radius comes from --radius or the task config.
 SERVE = {"speed_range": [16.0, 20.0], "aim": [-5.6, 0.0]}
 # v2 drive envelope: lateral-only raise (forward axis stays at the stock limit).
@@ -84,16 +86,33 @@ DEFAULT_T, DEFAULT_H, DEFAULT_W = 8, 192, 256
 BALL_STATE_CHANNELS = slice(6, 12)
 
 
+def set_scene_file(path) -> None:
+    """Override the scene XML the env and the render cameras compile.
+
+    ``None`` restores the committed scene; ``build_cfg(..., scene_file=...)``
+    sets it so the cameras built afterwards match the env's scene variant.
+    """
+    global _SCENE_FILE
+    _SCENE_FILE = None if path is None else Path(path)
+
+
+def get_scene_file() -> Path | None:
+    """Scene XML override in use (``None``: the committed scene)."""
+    return _SCENE_FILE
+
+
 # --------------------------------------------------------------- env + config
 def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
               phys_dr: bool = False, phys_seed: int = 0,
-              phys_strength: float = 1.0):
+              phys_strength: float = 1.0, scene_file=None):
     """Compose the task cfg with the v2 serve/envelope overrides and the env override.
 
     ``radius=None`` keeps the task config's aim radius (1.5 m for this task);
     an explicit value matches a policy trained on a different serve tier.
     ``phys_dr`` adds the reset-mode physics randomisation terms from
     ``dr_phys.py`` (default off, so the env is untouched).
+    ``scene_file`` swaps the scene XML (a ``dr_scene`` variant) and records it
+    for the render cameras, which compile their own model (default: committed).
     """
     from omegaconf import OmegaConf
     from unilab.visualization.interactive_playback import build_offpolicy_env_cfg_override
@@ -117,6 +136,9 @@ def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
         from dr_phys import inject_physics_dr
 
         inject_physics_dr(cfg, phys_seed, phys_strength)
+    if scene_file is not None:
+        cfg.env.scene.model_file = str(Path(scene_file))
+        set_scene_file(scene_file)
     cfg.algo.seed = cfg_seed
     override = build_offpolicy_env_cfg_override("sac", cfg, root_dir=str(REPO))
     override["seed"] = cfg_seed
@@ -168,7 +190,7 @@ class VACam:
         from unilab.visualization.playback_state import PhysicsStateApplier
 
         self.height, self.width = int(height), int(width)
-        spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
+        spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         cam = spec.body("base").add_camera()
         cam.name = "VACam"
         cam.pos = (0.0, -0.24, 0.52)
@@ -223,7 +245,7 @@ class FarCam:
             scale = self.raw_h / 1080.0
             crop = (int(round(self.CROP[0] * scale)), self.raw_h)
         self.crop = (int(crop[0]), int(crop[1]))
-        spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
+        spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         spec.visual.global_.offwidth = self.raw_w
         spec.visual.global_.offheight = self.raw_h
         cam = spec.body("base").add_camera()
@@ -278,7 +300,7 @@ class StereoCam:
         self.band = det.CROP
         self.h = int(det.CROP[1] - det.CROP[0])
         self.w = int(det.W)
-        spec = mujoco.MjSpec.from_file(str(REPO / "assets/tennis_catch_wheel/scene_wheel.xml"))
+        spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         spec.visual.global_.offwidth = det.W
         spec.visual.global_.offheight = det.H
         for name, lateral in (("StereoL", +det.BASE_LATERAL), ("StereoR", -det.BASE_LATERAL)):
@@ -1229,6 +1251,9 @@ def main() -> None:
                          "joint damping/frictionloss and drive gains (default off)")
     ap.add_argument("--dr-phys-strength", type=float, default=1.0,
                     help="physics-DR strength (0 = no-op, 1 = full bands)")
+    ap.add_argument("--scene-eval", type=int, default=None, metavar="SEED",
+                    help="evaluate on a generated scene variant "
+                         "(dr_scene.SceneRand(SEED).variant(0); default: clean scene)")
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -1253,17 +1278,26 @@ def main() -> None:
     phys_seed = int(args.dr_eval) if args.dr_eval is not None else int(args.cfg_seed)
     phys_strength = float(args.dr_phys_strength)
     phys = dict(phys_dr=phys_dr, phys_seed=phys_seed, phys_strength=phys_strength)
+    scene_file = None
+    scene_desc = None
+    if args.scene_eval is not None:
+        from dr_scene import SceneRand
+
+        variant = SceneRand(int(args.scene_eval)).variant(0)
+        scene_file, scene_desc = variant["path"], variant["desc"]
     control = None
     if args.teacher:
         label = args.label or "teacher"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys)
+                                                   args.serve_speed, **phys, scene_file=scene_file)
         source = TeacherSource(act_cfg)
         mode_name = "teacher"
     elif args.vrl is not None:
         label = args.label or "vrl"
+        if args.scene_eval is not None:
+            label += f"_scene{args.scene_eval}"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys)
+                                                   args.serve_speed, **phys, scene_file=scene_file)
         sys.path.insert(0, str(REPO / "va_sim"))
         from train_vrl import VRLPolicy
 
@@ -1278,7 +1312,7 @@ def main() -> None:
     elif args.stereo:
         label = args.label or "stereo"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys)
+                                                   args.serve_speed, **phys, scene_file=scene_file)
         source = StereoSource(act_cfg, detector=args.detector,
                               det_mode=det_mode, motion_tau=args.motion_tau,
                               diag=args.diag_out is not None)
@@ -1286,7 +1320,7 @@ def main() -> None:
     elif args.random:
         label = args.label or "random"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys)
+                                                   args.serve_speed, **phys, scene_file=scene_file)
         source = RandomSource(args.frames, args.height, args.width, args.pool_seed)
         mode_name = "random"
     else:
@@ -1294,7 +1328,7 @@ def main() -> None:
         policy, meta = load_policy(args.ckpt)
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys)
+                                                   args.serve_speed, **phys, scene_file=scene_file)
         control = args.control
         if control == "auto":
             control = (str(meta.get("goal_kind", "goal"))
@@ -1335,6 +1369,8 @@ def main() -> None:
           f"cfg_seed={args.cfg_seed}  pool_seed={args.pool_seed}..{args.pool_seed + args.batches - 1}")
     print(f"serve speed {serve['speed_range']} m/s  radius {serve['radius']}  aim {serve['aim']}  "
           f"action vmax {ENVELOPE['vmax']} accel {ENVELOPE['accel']}")
+    if scene_file is not None:
+        print(f"scene variant scene={args.scene_eval}: {scene_desc}")
     if phys_dr:
         print(f"physics DR seed {phys_seed} strength {phys_strength}: mass +-10%, "
               "wheel friction +-20%, joint damping/frictionloss +-30%, gains +-10% "
@@ -1427,6 +1463,8 @@ def main() -> None:
         "action_envelope": ENVELOPE,
         "phys_dr": ({"seed": phys_seed, "strength": phys_strength}
                     if phys_dr else None),
+        "scene": ({"seed": int(args.scene_eval), "file": str(scene_file),
+                   "desc": scene_desc} if scene_file is not None else None),
         "state_ball_channels": args.ball_state,
         "control": control,
         "decided": decided,
