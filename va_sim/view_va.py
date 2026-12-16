@@ -16,6 +16,7 @@ The window follows the robot every step; the source is the same one
 ``eval_va.py`` scores (``--stereo`` = two 1080p views + triangulation + EKF).
 W/S/A/D or the mouse move the free camera; Esc closes.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -35,47 +36,79 @@ import eval_va as ev  # noqa: E402
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stereo", action="store_true",
-                    help="drive with the stereo detector + teacher PD (no checkpoint)")
-    ap.add_argument("--vrl", type=Path, default=None,
-                    help="train_vrl PPO checkpoint (visual RL)")
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "--stereo",
+        action="store_true",
+        help="drive with the stereo detector + teacher PD (no checkpoint)",
+    )
+    ap.add_argument(
+        "--vrl", type=Path, default=None, help="train_vrl PPO checkpoint (visual RL)"
+    )
     ap.add_argument("--ckpt", default="va_sim/runs/train_r05_far2/va.pt")
     ap.add_argument("--radius", type=float, default=0.5, help="serve aim radius [m]")
     ap.add_argument("--episodes", type=int, default=8, help="serves to play")
-    ap.add_argument("--speed", type=float, default=1.0, help="playback speed (0.5 = slow)")
+    ap.add_argument(
+        "--speed", type=float, default=1.0, help="playback speed (0.5 = slow)"
+    )
     ap.add_argument("--cam-distance", type=float, default=6.0)
     ap.add_argument("--pool-seed", type=int, default=3000)
-    ap.add_argument("--serve-speed", type=float, nargs=2, default=None,
-                    metavar=("LO", "HI"), help="serve speed band (default 16-20)")
+    ap.add_argument(
+        "--serve-speed",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("LO", "HI"),
+        help="serve speed band (default 16-20)",
+    )
+    ap.add_argument("--scene-eval", type=int, default=None, metavar="SEED")
+    ap.add_argument("--scene-textured", action="store_true")
+    ap.add_argument(
+        "--scene-ood",
+        choices=("warm_wall", "checker_wall", "stripe_bright"),
+        default=None,
+    )
     args = ap.parse_args()
 
     import mujoco
     import mujoco.viewer
+    import teacher_baseline as tb
     from unilab.scripts.play_interactive import _load_viewer_model
     from unilab.visualization.playback_state import PhysicsStateApplier
 
-    import catch_tasks.manager_terms as met
-    import teacher_baseline as tb
-
     meta = None
     if args.vrl is not None:
-        from train_vrl import VRLPolicy  # noqa: F401  (imported for clarity)
+        from train_vrl import build_vrl_policy  # noqa: F401
     if not args.stereo and args.vrl is None:
         policy, meta = ev.load_policy(Path(args.ckpt))
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
         Hf, Wf = int(meta.get("Hf", 640)), int(meta.get("Wf", 1920))
         pool = int(meta.get("far_prepool", 4))
 
-    cfg, override, params, act_cfg = ev.build_cfg(cfg_seed=0, radius=args.radius,
-                                                  speed=args.serve_speed)
+    scene_file = None
+    if args.scene_ood is not None:
+        from dr_scene import ood_variant
+
+        scene_file = ood_variant(args.scene_ood)["path"]
+    elif args.scene_eval is not None:
+        from dr_scene import SceneRand
+
+        scene_file = SceneRand(int(args.scene_eval), textured=args.scene_textured).variant(0)["path"]
+
+    cfg, override, params, act_cfg = ev.build_cfg(
+        cfg_seed=0, radius=args.radius, speed=args.serve_speed, scene_file=scene_file
+    )
     spawn, outcome, attach, restore = tb.install_fixed_serves(
-        params, args.episodes, 1, args.pool_seed, park=False)
+        params, args.episodes, 1, args.pool_seed, park=False
+    )
     env = None
     stereo_cam = None
     try:
         env, state = ev.make_env(cfg, override, 1)
+        import catch_tasks.manager_terms as met
+
         if args.stereo:
             control = "stereo"
             source = ev.StereoSource(act_cfg)
@@ -86,18 +119,23 @@ def main() -> None:
 
             ck = torch.load(args.vrl, map_location="cpu", weights_only=False)
             meta = ck["meta"]
-            policy = tv.VRLPolicy(meta)
+            policy = tv.build_vrl_policy(meta)
             policy.load_state_dict(ck["model"])
             policy.eval().to("cuda" if torch.cuda.is_available() else "cpu")
             control = "vrl"
-            source = ev.VRLSource(policy, int(meta["T"]), int(meta["H"]),
-                                  int(meta["W"]), int(meta.get("stem", 4)))
+            source = ev.VRLSource(
+                policy,
+                int(meta["T"]),
+                int(meta["H"]),
+                int(meta["W"]),
+                int(meta.get("stem", 4)),
+            )
             stereo_cam = None
             if source.visual:
-                T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
+                H, W = int(meta["H"]), int(meta["W"])
                 near_cam = ev.VACam(env, H, W)
                 far_cam = None
-                ring = ev.FrameRing(1, T, H, W)
+                ring = ev.FrameRing(1, source.T, H, W)
                 far_ring = None
             else:
                 near_cam = far_cam = ring = far_ring = None
@@ -130,27 +168,43 @@ def main() -> None:
                 snap = np.asarray(env.get_physics_state_snapshot())
                 if stereo_cam is not None:
                     stereo = stereo_cam.render(snap)
-                    action = source.act(env, state, np.ones(1, dtype=bool),
-                                        None, None, stereo)
+                    action = source.act(
+                        env, state, np.ones(1, dtype=bool), None, None, stereo
+                    )
                 else:
                     ring.push(near_cam.render(snap))
                     far = None
                     if far_ring is not None:
                         far_ring.push(far_cam.render(snap))
                         far = far_ring.window()
-                    action = source.act(env, state, np.ones(1, dtype=bool),
-                                        ring.window(), far)
+                    action = source.act(
+                        env, state, np.ones(1, dtype=bool), ring.window(), far
+                    )
                 state = env.step(action)
-                ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
+                ended = (
+                    (state.terminated | state.truncated)
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(bool)
+                )
                 source.after_step(ended)
                 if bool(ended.any()):
-                    got = int(env.termination_manager.get_term("caught").detach().cpu().numpy()[0])
+                    got = int(
+                        env.termination_manager.get_term("caught")
+                        .detach()
+                        .cpu()
+                        .numpy()[0]
+                    )
                     played += 1
                     caught += got
-                    print(f"serve {played}/{args.episodes}: {'CATCH' if got else 'miss'}",
-                          flush=True)
-                    ids = torch.as_tensor(np.flatnonzero(ended), dtype=torch.int64,
-                                          device=env.device)
+                    print(
+                        f"serve {played}/{args.episodes}: {'CATCH' if got else 'miss'}",
+                        flush=True,
+                    )
+                    ids = torch.as_tensor(
+                        np.flatnonzero(ended), dtype=torch.int64, device=env.device
+                    )
                     env.reset(ids)
                     if ring is not None:
                         ring.reset(np.flatnonzero(ended))
@@ -169,6 +223,10 @@ def main() -> None:
             print(f"detector {source.summary()}", flush=True)
         print(f"done: {caught}/{played} caught", flush=True)
     finally:
+        if "source" in locals() and hasattr(source, "close"):
+            source.close()
+        if "near_cam" in locals() and near_cam is not None:
+            near_cam.close()
         if stereo_cam is not None:
             stereo_cam.close()
         if env is not None:

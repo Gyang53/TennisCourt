@@ -39,6 +39,9 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=25)
+    ap.add_argument("--scene-eval", type=int, default=None, metavar="SEED")
+    ap.add_argument("--scene-textured", action="store_true")
+    ap.add_argument("--scene-ood", choices=("warm_wall", "checker_wall", "stripe_bright"), default=None)
     ap.add_argument("--out", type=Path, default=REPO / "va_sim/runs/demo_vrl.mp4")
     args = ap.parse_args()
 
@@ -51,7 +54,17 @@ def main() -> None:
     import eval_va as ev
     import teacher_baseline as tb
 
-    cfg, override, params, act_cfg = ev.build_cfg(0, args.radius, args.serve_speed)
+    scene_file = None
+    if args.scene_ood is not None:
+        from dr_scene import ood_variant
+
+        scene_file = ood_variant(args.scene_ood)["path"]
+    elif args.scene_eval is not None:
+        from dr_scene import SceneRand
+
+        scene_file = SceneRand(int(args.scene_eval), textured=args.scene_textured).variant(0)["path"]
+
+    cfg, override, params, act_cfg = ev.build_cfg(0, args.radius, args.serve_speed, scene_file=scene_file)
     spawn, outcome, attach, restore = tb.install_fixed_serves(
         params, args.episodes, 1, args.pool_seed, park=False)
     env = None
@@ -62,18 +75,18 @@ def main() -> None:
             near_cam = far_cam = ring = far_ring = None
         else:
             sys.path.insert(0, str(REPO / "va_sim"))
-            from train_vrl import VRLPolicy
+            from train_vrl import build_vrl_policy
 
             ck = torch.load(args.vrl, map_location="cpu", weights_only=False)
             meta = ck["meta"]
-            policy = VRLPolicy(meta)
+            policy = build_vrl_policy(meta)
             policy.load_state_dict(ck["model"])
             policy.eval().to("cuda" if torch.cuda.is_available() else "cpu")
             source = ev.VRLSource(policy, int(meta["T"]), int(meta["H"]), int(meta["W"]),
                                   int(meta.get("stem", 4)))
-            T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
+            H, W = int(meta["H"]), int(meta["W"])
             near_cam = ev.VACam(env, H, W) if source.visual else None
-            ring = ev.FrameRing(1, T, H, W) if source.visual else None
+            ring = ev.FrameRing(1, source.T, H, W) if source.visual else None
         source.attach(env)
 
         mj_model = _load_viewer_model(env, use_env_visual_model=True)
@@ -108,6 +121,7 @@ def main() -> None:
             renderer.update_scene(viz, camera=cam)
             frames.append(renderer.render().copy())
             ended = (state.terminated | state.truncated).detach().cpu().numpy().astype(bool)
+            source.after_step(ended)
             if bool(ended.any()):
                 got = int(env.termination_manager.get_term("caught").detach().cpu().numpy()[0])
                 caught += got
@@ -118,7 +132,6 @@ def main() -> None:
                 env.reset(torch.as_tensor(ids, dtype=torch.int64, device=env.device))
                 if ring is not None:
                     ring.reset(ids)
-                source.after_step(ended)
             if len(frames) > 12000:
                 print("frame cap reached", flush=True)
                 break
@@ -129,6 +142,10 @@ def main() -> None:
         print(f"wrote {args.out}  {len(frames)} frames  "
               f"caught {caught}/{len(episodes)}", flush=True)
     finally:
+        if "source" in locals() and hasattr(source, "close"):
+            source.close()
+        if "near_cam" in locals() and near_cam is not None:
+            near_cam.close()
         if env is not None:
             env.close()
         restore()

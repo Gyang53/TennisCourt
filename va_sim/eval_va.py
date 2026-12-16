@@ -70,7 +70,20 @@ sys.path.insert(0, str(REPO / "eval"))
 sys.path.insert(0, str(REPO / "va_sim"))
 RUNS = Path(__file__).resolve().parent / "runs"
 
-TASK = "tc_catch_wheel_narrow/mujoco"
+TASK_PREFIX = "tc_catch_wheel_narrow"
+TASK = f"{TASK_PREFIX}/mujoco"
+
+
+def set_backend(backend: str) -> None:
+    """Select the UniLab physics backend used by the task config (mujoco/mjwarp)."""
+    global TASK
+    if backend not in ("mujoco", "mjwarp"):
+        raise ValueError(f"unknown backend {backend!r}; choose mujoco or mjwarp")
+    TASK = f"{TASK_PREFIX}/{backend}"
+
+
+def get_backend() -> str:
+    return TASK.rsplit("/", 1)[-1]
 BASE_SCENE = REPO / "assets/tennis_catch_wheel/scene_wheel.xml"
 _SCENE_FILE: Path | None = None
 # v2 serve tier; the aim radius comes from --radius or the task config.
@@ -104,7 +117,8 @@ def get_scene_file() -> Path | None:
 # --------------------------------------------------------------- env + config
 def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
               phys_dr: bool = False, phys_seed: int = 0,
-              phys_strength: float = 1.0, scene_file=None):
+              phys_strength: float = 1.0, scene_file=None,
+              backend: str | None = None):
     """Compose the task cfg with the v2 serve/envelope overrides and the env override.
 
     ``radius=None`` keeps the task config's aim radius (1.5 m for this task);
@@ -119,6 +133,8 @@ def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
 
     import teacher_baseline as tb
 
+    if backend is not None:
+        set_backend(backend)
     cfg = tb.compose_cfg(TASK)
     OmegaConf.set_struct(cfg, False)
     params = cfg.env.events.reset_catch.params
@@ -185,12 +201,17 @@ def _quat_from_xyaxes(x_axis, y_axis):
 class VACam:
     """In-memory VACam (API_NOTES section 6) rendering the env's physics snapshots."""
 
-    def __init__(self, env, height: int, width: int):
+    def __init__(self, env, height: int, width: int, bg_dr=None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
         self.height, self.width = int(height), int(width)
+        self.bg_dr = bg_dr
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
+        if self.bg_dr is not None:
+            from dr_bg import inject_bg_spec
+
+            inject_bg_spec(spec)
         cam = spec.body("base").add_camera()
         cam.name = "VACam"
         cam.pos = (0.0, -0.24, 0.52)
@@ -202,20 +223,42 @@ class VACam:
         self.data = mujoco.MjData(self.model)
         self.applier = PhysicsStateApplier(env, self.model)
         self.renderer = mujoco.Renderer(self.model, self.height, self.width)
+        self.cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "VACam")
+        self.last_cam_xpos = None
+        self.last_cam_xmat = None
         self.dr = None
 
     def render(self, snapshot: np.ndarray) -> np.ndarray:
         """Render every row of a ``(n, 1+nq+nv)`` snapshot to ``(n, H, W, 3)`` uint8."""
-        frames = np.empty((snapshot.shape[0], self.height, self.width, 3), dtype=np.uint8)
+        n = snapshot.shape[0]
+        frames = np.empty((n, self.height, self.width, 3), dtype=np.uint8)
+        cam_xpos = np.empty((n, 3), dtype=np.float64)
+        cam_xmat = np.empty((n, 3, 3), dtype=np.float64)
         if self.dr is not None:
             self.dr.apply(self.model, "VACam")
-        for row in range(snapshot.shape[0]):
+        for row in range(n):
+            if self.bg_dr is not None:
+                self.bg_dr.apply_row(self.model, self.renderer._mjr_context, row, n)
             self.applier.apply(snapshot[row], self.data)
+            cam_xpos[row] = self.data.cam_xpos[self.cam_id]
+            cam_xmat[row] = self.data.cam_xmat[self.cam_id].reshape(3, 3)
             self.renderer.update_scene(self.data, camera="VACam")
             frames[row] = self.renderer.render()
             if self.dr is not None:
                 frames[row] = self.dr.perturb(frames[row])
+        self.last_cam_xpos = cam_xpos
+        self.last_cam_xmat = cam_xmat
         return frames
+
+    def project_world(self, points_w: np.ndarray):
+        """Project ``(n, 3)`` world points into ``VACam`` pixels ``(u, v, depth)``."""
+        d = np.einsum("nji,nj->ni", self.last_cam_xmat, points_w - self.last_cam_xpos)
+        s = -d[:, 2]
+        safe_s = np.where(s > 1e-6, s, 1.0)
+        f = self.height / (2.0 * math.tan(math.radians(26.0) / 2.0))
+        u = self.width / 2.0 + f * d[:, 0] / safe_s
+        v = self.height / 2.0 - f * d[:, 1] / safe_s
+        return u, v, s
 
     def close(self) -> None:
         self.renderer.close()
@@ -233,12 +276,13 @@ class FarCam:
     CROP = (440, 1080)  # rows of the 1080p render: 25 m -> ~3 m incl. the bounce
 
     def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4,
-                 crop=None):
+                 crop=None, bg_dr=None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
         self.raw_h, self.raw_w = int(height), int(width)
         self.pool = int(pool)
+        self.bg_dr = bg_dr
         if crop is None:
             # the ball band, scaled with the render height (the band is a set of
             # view angles, so the rows scale with the resolution)
@@ -246,8 +290,13 @@ class FarCam:
             crop = (int(round(self.CROP[0] * scale)), self.raw_h)
         self.crop = (int(crop[0]), int(crop[1]))
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
+        if self.bg_dr is not None:
+            from dr_bg import inject_bg_spec
+
+            inject_bg_spec(spec)
         spec.visual.global_.offwidth = self.raw_w
         spec.visual.global_.offheight = self.raw_h
+        spec.visual.quality.offsamples = 4
         cam = spec.body("base").add_camera()
         cam.name = "VAFarCam"
         cam.pos = (0.0, -0.24, 0.52)
@@ -259,24 +308,53 @@ class FarCam:
         self.data = mujoco.MjData(self.model)
         self.applier = PhysicsStateApplier(env, self.model)
         self.renderer = mujoco.Renderer(self.model, self.raw_h, self.raw_w)
+        self.cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "VAFarCam")
+        self.last_cam_xpos = None
+        self.last_cam_xmat = None
         self.h = self.crop[1] - self.crop[0]
         self.w = self.raw_w
         self.ph, self.pw = self.h // self.pool, self.w // self.pool
         self.dr = None
 
     def render(self, snapshot: np.ndarray) -> np.ndarray:
-        """Rows of ``(540, 1920, 3)`` -> pooled ``(480, 160, 3)`` uint8 per row."""
-        out = np.empty((snapshot.shape[0], self.ph, self.pw, 3), dtype=np.uint8)
+        """Rows of ``(H, W, 3)`` -> cropped (and optionally pooled) ``(n, ph, pw, 3)`` uint8."""
+        n = snapshot.shape[0]
+        out = np.empty((n, self.ph, self.pw, 3), dtype=np.uint8)
+        cam_xpos = np.empty((n, 3), dtype=np.float64)
+        cam_xmat = np.empty((n, 3, 3), dtype=np.float64)
         if self.dr is not None:
             self.dr.apply(self.model, "VAFarCam")
-        for row in range(snapshot.shape[0]):
+        for row in range(n):
+            if self.bg_dr is not None:
+                self.bg_dr.apply_row(self.model, self.renderer._mjr_context, row, n)
             self.applier.apply(snapshot[row], self.data)
+            cam_xpos[row] = self.data.cam_xpos[self.cam_id]
+            cam_xmat[row] = self.data.cam_xmat[self.cam_id].reshape(3, 3)
             self.renderer.update_scene(self.data, camera="VAFarCam")
             band = self.renderer.render()[self.crop[0]:self.crop[1]]
             if self.dr is not None:
                 band = self.dr.perturb(band)
-            out[row] = band.reshape(self.ph, self.pool, self.pw, self.pool, 3).max(axis=(1, 3))
+            if self.pool == 1:
+                out[row] = band
+            else:
+                out[row] = band.reshape(self.ph, self.pool, self.pw, self.pool, 3).max(axis=(1, 3))
+        self.last_cam_xpos = cam_xpos
+        self.last_cam_xmat = cam_xmat
         return out
+
+    def project_world(self, points_w: np.ndarray):
+        """Project ``(n, 3)`` world points into ``FarCam`` band pixels ``(u, v, depth)``."""
+        d = np.einsum("nji,nj->ni", self.last_cam_xmat, points_w - self.last_cam_xpos)
+        s = -d[:, 2]
+        safe_s = np.where(s > 1e-6, s, 1.0)
+        f = self.raw_h / (2.0 * math.tan(math.radians(26.0) / 2.0))
+        u_raw = self.raw_w / 2.0 + f * d[:, 0] / safe_s
+        v_raw = self.raw_h / 2.0 - f * d[:, 1] / safe_s
+        if self.pool == 1:
+            return u_raw, v_raw - self.crop[0], s
+        u = (u_raw + 0.5) / self.pool - 0.5
+        v = ((v_raw - self.crop[0]) + 0.5) / self.pool - 0.5
+        return u, v, s
 
     def close(self) -> None:
         self.renderer.close()
@@ -333,6 +411,115 @@ class StereoCam:
                 left[row] = self.dr.perturb(left[row])
                 right[row] = self.dr.perturb(right[row])
         return left, right
+
+    def close(self) -> None:
+        self.renderer.close()
+
+
+class FastStereoCam:
+    """Rectified stereo pair on the base front edge at training resolution (360x480 -> 212x480).
+
+    Uses the exact geometry from ``va_sim/detect.py`` (baseline 0.60 m, fovy 26 deg,
+    10 deg pitch) rendered into a cropped band whose height is a multiple of 4.
+    """
+
+    def __init__(self, env, height: int = 360, width: int = 480, crop=None, bg_dr=None):
+        import mujoco
+        from unilab.visualization.playback_state import PhysicsStateApplier
+
+        import detect as det
+
+        self.det = det
+        self.raw_h, self.raw_w = int(height), int(width)
+        self.bg_dr = bg_dr
+        self.fovy = float(det.FOVY)
+        self.baseline = float(det.BASELINE)
+        if crop is None:
+            scale = self.raw_h / 1080.0
+            c0 = int(round(FarCam.CROP[0] * scale))
+            c1 = self.raw_h
+            h = c1 - c0
+            h_even = h - (h % 4)
+            crop = (c1 - h_even, c1)
+        self.crop = (int(crop[0]), int(crop[1]))
+        spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
+        if self.bg_dr is not None:
+            from dr_bg import inject_bg_spec
+
+            inject_bg_spec(spec)
+        spec.visual.global_.offwidth = self.raw_w
+        spec.visual.global_.offheight = self.raw_h
+        spec.visual.quality.offsamples = 4
+        for name, lateral in (("StereoL", +det.BASE_LATERAL), ("StereoR", -det.BASE_LATERAL)):
+            cam = spec.body("base").add_camera()
+            cam.name = name
+            cam.pos = (float(lateral), det.CAM_XY[0], det.CAM_XY[1])
+            cam.fovy = det.FOVY
+            cam.quat = _quat_from_xyaxes(tuple(det.X_CAM), tuple(det.Y_CAM))
+        self.model = spec.compile()
+        self.data = mujoco.MjData(self.model)
+        self.applier = PhysicsStateApplier(env, self.model)
+        self.renderer = mujoco.Renderer(self.model, self.raw_h, self.raw_w)
+        self.cam_id_l = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "StereoL")
+        self.cam_id_r = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "StereoR")
+        self.h = self.crop[1] - self.crop[0]
+        self.w = self.raw_w
+        self.dr = None
+        self.last_cam_xpos_l = None
+        self.last_cam_xmat_l = None
+        self.last_cam_xpos_r = None
+        self.last_cam_xmat_r = None
+
+    def render(self, snapshot: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(n, 1+nq+nv)`` -> ``(left, right)`` each ``(n, self.h, self.w, 3)`` uint8."""
+        n = snapshot.shape[0]
+        left = np.empty((n, self.h, self.w, 3), dtype=np.uint8)
+        right = np.empty_like(left)
+        xpos_l = np.empty((n, 3), dtype=np.float64)
+        xmat_l = np.empty((n, 3, 3), dtype=np.float64)
+        xpos_r = np.empty((n, 3), dtype=np.float64)
+        xmat_r = np.empty((n, 3, 3), dtype=np.float64)
+        if self.dr is not None:
+            self.dr.apply(self.model, "StereoL")
+            self.dr.apply(self.model, "StereoR")
+        for row in range(n):
+            if self.bg_dr is not None:
+                self.bg_dr.apply_row(self.model, self.renderer._mjr_context, row, n)
+            self.applier.apply(snapshot[row], self.data)
+            xpos_l[row] = self.data.cam_xpos[self.cam_id_l]
+            xmat_l[row] = self.data.cam_xmat[self.cam_id_l].reshape(3, 3)
+            xpos_r[row] = self.data.cam_xpos[self.cam_id_r]
+            xmat_r[row] = self.data.cam_xmat[self.cam_id_r].reshape(3, 3)
+            self.renderer.update_scene(self.data, camera="StereoL")
+            band_l = self.renderer.render()[self.crop[0]:self.crop[1]]
+            self.renderer.update_scene(self.data, camera="StereoR")
+            band_r = self.renderer.render()[self.crop[0]:self.crop[1]]
+            if self.dr is not None:
+                band_l = self.dr.perturb(band_l)
+                band_r = self.dr.perturb(band_r)
+            left[row] = band_l
+            right[row] = band_r
+        self.last_cam_xpos_l = xpos_l
+        self.last_cam_xmat_l = xmat_l
+        self.last_cam_xpos_r = xpos_r
+        self.last_cam_xmat_r = xmat_r
+        return left, right
+
+    def _project_one(self, points_w: np.ndarray, xpos: np.ndarray, xmat: np.ndarray):
+        d = np.einsum("nji,nj->ni", xmat, points_w - xpos)
+        s = -d[:, 2]
+        safe_s = np.where(s > 1e-6, s, 1.0)
+        f = self.raw_h / (2.0 * math.tan(math.radians(self.fovy) / 2.0))
+        u = self.raw_w / 2.0 + f * d[:, 0] / safe_s
+        v = self.raw_h / 2.0 - f * d[:, 1] / safe_s - self.crop[0]
+        return u, v, s
+
+    def project_world(self, points_w: np.ndarray):
+        """Project ``(n, 3)`` world points into ``((u_l, v_l, s_l), (u_r, v_r, s_r))``."""
+        return (
+            self._project_one(points_w, self.last_cam_xpos_l, self.last_cam_xmat_l),
+            self._project_one(points_w, self.last_cam_xpos_r, self.last_cam_xmat_r),
+        )
 
     def close(self) -> None:
         self.renderer.close()
@@ -617,7 +804,7 @@ class BallSource(GoalSource):
 
 
 class VRLSource(ActionSource):
-    """A ``train_vrl`` PPO checkpoint: frames + proprio -> deterministic action."""
+    """A ``train_vrl`` PPO checkpoint (v1 legacy or v2 pure-vision recurrent)."""
 
     visual = True
 
@@ -626,29 +813,128 @@ class VRLSource(ActionSource):
 
         self.prepool = prepool
         self.policy = policy
+        self.meta = dict(getattr(policy, "_meta", {}))
+        self.arch = str(self.meta.get("arch", "v1"))
+        self.is_v2 = self.arch == "v2"
         self.kind = str(getattr(policy, "obs", "pixels"))
         self.visual = self.kind == "pixels"      # frame ring only for camera obs
-        self.T, self.H, self.W = int(T), int(H), int(W)
+        self.T = 2 if self.is_v2 else int(T)
+        self.H, self.W = int(H), int(W)
         self.stem = int(stem)
-        self.meta = dict(getattr(policy, "_meta", {}))
         self.use_far = bool(getattr(policy, "far", False))
+        self.use_stereo = bool(getattr(policy, "stereo", False))
         self.far_cam = None
+        self.stereo_cam = None
+        self.far_every = int(self.meta.get("far_every", 1))
+        self.far_pool2 = int(self.meta.get("far_pool2", 1 if self.is_v2 else 2))
+        self.h_gru = None
+        self.prev_far = None
+        self.has_prev_far = None
+        self.far_cache = None
+        self.prev_sl = None
+        self.prev_sr = None
+        self.has_prev_stereo = None
+        self.step_count = None
         self.infer_s = 0.0
         self.infer_steps = 0
 
     def attach(self, env) -> None:
+        dev = next(self.policy.parameters()).device
+        if self.is_v2:
+            self.h_gru = self.policy.init_hidden(env.num_envs, dev)
+            self.prev_far = None
+            self.has_prev_far = np.zeros(env.num_envs, dtype=bool)
+            self.far_cache = None
+            self.prev_sl = None
+            self.prev_sr = None
+            self.has_prev_stereo = np.zeros(env.num_envs, dtype=bool)
+            self.step_count = np.zeros(env.num_envs, dtype=np.int64)
+        if self.use_stereo:
+            meta = self.meta
+            if self.stereo_cam is not None:
+                self.stereo_cam.close()
+            self.stereo_cam = FastStereoCam(
+                env,
+                height=int(meta["stereo_render"][0]),
+                width=int(meta["stereo_render"][1]),
+                crop=meta["stereo_crop"],
+            )
+            self.stereo_cam.dr = getattr(self, "dr", None)
+            return
         if not self.use_far:
             return
         meta = self.meta
+        if self.far_cam is not None:
+            self.far_cam.close()
         self.far_cam = FarCam(env, height=int(meta["far_render"][0]),
                               width=int(meta["far_render"][1]), pool=1,
                               crop=meta["far_crop"])
         self.far_cam.dr = getattr(self, "dr", None)
-        self.far_pool2 = int(meta.get("far_pool2", 2))
+        self.far_pool2 = int(meta.get("far_pool2", 1 if self.is_v2 else 2))
 
     def act(self, env, state, active, frames, far=None, stereo=None):
         started = time.perf_counter()
         dev = next(self.policy.parameters()).device
+        if self.is_v2:
+            cur_near = frames[:, 1].to(dev)
+            prev_near = frames[:, 0].to(dev)
+            near_6 = torch.cat([cur_near - 0.5, cur_near - prev_near], dim=1)
+            aux_6 = None
+            if self.stereo_cam is not None:
+                band_l, band_r = self.stereo_cam.render(
+                    np.asarray(env.get_physics_state_snapshot()))
+                cur_sl = torch.from_numpy(np.ascontiguousarray(band_l.transpose(0, 3, 1, 2)))
+                cur_sl = cur_sl.to(dev).float().div_(255.0)
+                cur_sr = torch.from_numpy(np.ascontiguousarray(band_r.transpose(0, 3, 1, 2)))
+                cur_sr = cur_sr.to(dev).float().div_(255.0)
+                if self.prev_sl is None:
+                    self.prev_sl = cur_sl.clone()
+                if self.prev_sr is None:
+                    self.prev_sr = cur_sr.clone()
+                hp_s = torch.as_tensor(self.has_prev_stereo, device=dev)[:, None, None, None]
+                prev_l = torch.where(hp_s, self.prev_sl, cur_sl)
+                prev_r = torch.where(hp_s, self.prev_sr, cur_sr)
+                sl_6 = torch.cat([cur_sl - 0.5, cur_sl - prev_l], dim=1)
+                sr_6 = torch.cat([cur_sr - 0.5, cur_sr - prev_r], dim=1)
+                self.prev_sl = cur_sl
+                self.prev_sr = cur_sr
+                self.has_prev_stereo[:] = True
+                aux_6 = (sl_6, sr_6)
+            elif self.far_cam is not None:
+                need_render = (
+                    self.far_cache is None
+                    or self.far_every <= 1
+                    or (~self.has_prev_far).any()
+                    or ((self.step_count % self.far_every) == 0).any()
+                )
+                if need_render:
+                    band = self.far_cam.render(np.asarray(env.get_physics_state_snapshot()))
+                    if self.far_pool2 > 1:
+                        n, h, w, c = band.shape
+                        band = band.reshape(n, h // self.far_pool2, self.far_pool2,
+                                            w // self.far_pool2, self.far_pool2, c).max(axis=(2, 4))
+                    cur_far = torch.from_numpy(np.ascontiguousarray(band.transpose(0, 3, 1, 2)))
+                    cur_far = cur_far.to(dev).float().div_(255.0)
+                    if self.prev_far is None:
+                        self.prev_far = cur_far.clone()
+                    hp = torch.as_tensor(self.has_prev_far, device=dev)[:, None, None, None]
+                    prev_f = torch.where(hp, self.prev_far, cur_far)
+                    far_6 = torch.cat([cur_far - 0.5, cur_far - prev_f], dim=1)
+                    self.prev_far = cur_far
+                    self.has_prev_far[:] = True
+                    self.far_cache = far_6
+                else:
+                    far_6 = self.far_cache
+                aux_6 = far_6
+            # STRICT NO-LEAK: actor only ever receives the 6-d robot proprioception.
+            prop_6 = state.obs["obs"][:, :6].to(dev, torch.float32)
+            with torch.no_grad():
+                action, self.h_gru, _ = self.policy.step_act(
+                    near_6, aux_6, prop_6, self.h_gru, deterministic=True)
+            self.infer_s += time.perf_counter() - started
+            self.infer_steps += 1
+            return action.to(device=env.device, dtype=torch.float32)
+
         if self.kind == "pixels":
             obs = self.prepool(frames.to(dev), self.stem)
         else:
@@ -668,6 +954,28 @@ class VRLSource(ActionSource):
         self.infer_s += time.perf_counter() - started
         self.infer_steps += 1
         return action.to(device=env.device, dtype=torch.float32)
+
+    def after_step(self, ended: np.ndarray) -> None:
+        if not self.is_v2:
+            return
+        if self.h_gru is not None and ended.any():
+            ended_t = torch.as_tensor(ended, device=self.h_gru.device, dtype=torch.bool)
+            self.h_gru[:, ended_t, :] = 0.0
+        if self.has_prev_far is not None:
+            self.has_prev_far[ended] = False
+        if self.has_prev_stereo is not None:
+            self.has_prev_stereo[ended] = False
+        if self.step_count is not None:
+            self.step_count[ended] = 0
+            self.step_count[~ended] += 1
+
+    def close(self) -> None:
+        if self.far_cam is not None:
+            self.far_cam.close()
+            self.far_cam = None
+        if self.stereo_cam is not None:
+            self.stereo_cam.close()
+            self.stereo_cam = None
 
 
 class StereoSource(ActionSource):
@@ -1120,6 +1428,8 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
                     far_ring.reset(ids)
             steps += 1
     finally:
+        if hasattr(source, "close"):
+            source.close()
         if stereo_cam is not None:
             stereo_cam.close()
         if camera is not None:
@@ -1263,6 +1573,8 @@ def main() -> None:
                          "(npz + summary; default off)")
     mode.add_argument("--random", action="store_true",
                       help="uniform random actions through the visual pipeline")
+    ap.add_argument("--backend", choices=("mujoco", "mjwarp"), default="mujoco",
+                    help="UniLab physics backend (mjwarp = GPU physics; mujoco = CPU)")
     ap.add_argument("--envs", type=int, default=8, help="rows per batch (one serve each)")
     ap.add_argument("--batches", type=int, default=8, help="fresh envs = cold batches")
     ap.add_argument("--pool-seed", type=int, default=POOL_SEED,
@@ -1307,6 +1619,11 @@ def main() -> None:
     ap.add_argument("--scene-eval", type=int, default=None, metavar="SEED",
                     help="evaluate on a generated scene variant "
                          "(dr_scene.SceneRand(SEED).variant(0); default: clean scene)")
+    ap.add_argument("--scene-textured", action="store_true",
+                    help="with --scene-eval: enable procedural textures and full-gamut walls")
+    ap.add_argument("--scene-ood", choices=("warm_wall", "checker_wall", "stripe_bright"),
+                    default=None,
+                    help="evaluate on a hard held-out OOD preset scene")
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -1331,32 +1648,44 @@ def main() -> None:
     phys_seed = int(args.dr_eval) if args.dr_eval is not None else int(args.cfg_seed)
     phys_strength = float(args.dr_phys_strength)
     phys = dict(phys_dr=phys_dr, phys_seed=phys_seed, phys_strength=phys_strength)
+    if args.scene_eval is not None and args.scene_ood is not None:
+        sys.exit("--scene-eval and --scene-ood are mutually exclusive.")
     scene_file = None
     scene_desc = None
-    if args.scene_eval is not None:
+    scene_id = None
+    if args.scene_ood is not None:
+        from dr_scene import ood_variant
+
+        variant = ood_variant(args.scene_ood)
+        scene_file, scene_desc = variant["path"], variant["desc"]
+        scene_id = args.scene_ood
+    elif args.scene_eval is not None:
         from dr_scene import SceneRand
 
-        variant = SceneRand(int(args.scene_eval)).variant(0)
+        variant = SceneRand(int(args.scene_eval), textured=args.scene_textured).variant(0)
         scene_file, scene_desc = variant["path"], variant["desc"]
+        scene_id = int(args.scene_eval)
     control = None
     if args.teacher:
         label = args.label or "teacher"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys, scene_file=scene_file)
+                                                   args.serve_speed, **phys, scene_file=scene_file, backend=args.backend)
         source = TeacherSource(act_cfg)
         mode_name = "teacher"
     elif args.vrl is not None:
         label = args.label or "vrl"
-        if args.scene_eval is not None:
-            label += f"_scene{args.scene_eval}"
+        if args.scene_ood is not None:
+            label += f"_ood_{args.scene_ood}"
+        elif args.scene_eval is not None:
+            label += f"_scene{args.scene_eval}" + ("_tex" if args.scene_textured else "")
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys, scene_file=scene_file)
+                                                   args.serve_speed, **phys, scene_file=scene_file, backend=args.backend)
         sys.path.insert(0, str(REPO / "va_sim"))
-        from train_vrl import VRLPolicy
+        from train_vrl import build_vrl_policy
 
         ck = torch.load(args.vrl, map_location="cpu", weights_only=False)
         meta = ck["meta"]
-        policy = VRLPolicy(meta)
+        policy = build_vrl_policy(meta)
         policy.load_state_dict(ck["model"])
         policy.eval().to("cuda" if torch.cuda.is_available() else "cpu")
         source = VRLSource(policy, int(meta["T"]), int(meta["H"]), int(meta["W"]),
@@ -1365,7 +1694,7 @@ def main() -> None:
     elif args.stereo:
         label = args.label or "stereo"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys, scene_file=scene_file)
+                                                   args.serve_speed, **phys, scene_file=scene_file, backend=args.backend)
         source = StereoSource(act_cfg, detector=args.detector,
                               det_mode=det_mode, motion_tau=args.motion_tau,
                               diag=args.diag_out is not None)
@@ -1373,7 +1702,7 @@ def main() -> None:
     elif args.random:
         label = args.label or "random"
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys, scene_file=scene_file)
+                                                   args.serve_speed, **phys, scene_file=scene_file, backend=args.backend)
         source = RandomSource(args.frames, args.height, args.width, args.pool_seed)
         mode_name = "random"
     else:
@@ -1381,7 +1710,7 @@ def main() -> None:
         policy, meta = load_policy(args.ckpt)
         T, H, W = int(meta["T"]), int(meta["H"]), int(meta["W"])
         cfg, override, params, act_cfg = build_cfg(args.cfg_seed, args.radius,
-                                                   args.serve_speed, **phys, scene_file=scene_file)
+                                                   args.serve_speed, **phys, scene_file=scene_file, backend=args.backend)
         control = args.control
         if control == "auto":
             control = (str(meta.get("goal_kind", "goal"))
@@ -1423,7 +1752,7 @@ def main() -> None:
     print(f"serve speed {serve['speed_range']} m/s  radius {serve['radius']}  aim {serve['aim']}  "
           f"action vmax {ENVELOPE['vmax']} accel {ENVELOPE['accel']}")
     if scene_file is not None:
-        print(f"scene variant scene={args.scene_eval}: {scene_desc}")
+        print(f"scene variant scene={scene_id}: {scene_desc}")
     if phys_dr:
         print(f"physics DR seed {phys_seed} strength {phys_strength}: mass +-10%, "
               "wheel friction +-20%, joint damping/frictionloss +-30%, gains +-10% "
@@ -1508,6 +1837,7 @@ def main() -> None:
         "mode": mode_name,
         "label": label,
         "task": TASK,
+        "backend": args.backend,
         "envs": args.envs,
         "batches": args.batches,
         "cfg_seed": args.cfg_seed,
@@ -1516,7 +1846,7 @@ def main() -> None:
         "action_envelope": ENVELOPE,
         "phys_dr": ({"seed": phys_seed, "strength": phys_strength}
                     if phys_dr else None),
-        "scene": ({"seed": int(args.scene_eval), "file": str(scene_file),
+        "scene": ({"seed": scene_id, "file": str(scene_file),
                    "desc": scene_desc} if scene_file is not None else None),
         "state_ball_channels": args.ball_state,
         "control": control,
@@ -1534,6 +1864,9 @@ def main() -> None:
         ],
         "wall_s": wall,
     }
+    if mode_name == "vrl":
+        payload["checkpoint"] = str(args.vrl)
+        payload["arch"] = str(source.arch)
     if mode_name == "ckpt":
         payload["checkpoint"] = str(args.ckpt)
         payload["frames"] = source.T

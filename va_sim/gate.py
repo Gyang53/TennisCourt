@@ -41,6 +41,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--label", default="gate")
     ap.add_argument("--radius", type=float, default=0.5)
     ap.add_argument("--serve-speed", type=float, nargs=2, default=[12.0, 16.0])
+    ap.add_argument("--textured", action="store_true", help="use textured SceneRand variants")
+    ap.add_argument("--ood", action="store_true", help="also evaluate held-out OOD presets")
     return ap.parse_args()
 
 
@@ -70,10 +72,16 @@ def main() -> None:
     model = args.vrl or args.detector
 
     rows = []
-    jobs = [("clean", [])] + [(f"s{s}", ["--scene-eval", str(s)]) for s in args.scenes]
-    for name, extra in jobs:
-        # eval_va appends _scene<seed> when --scene-eval is given
-        suffix = "" if "--scene-eval" not in extra else f"_scene{extra[-1]}"
+    tex_flag = ["--scene-textured"] if args.textured else []
+    jobs = [("clean", [], "")] + [
+        (f"s{s}", ["--scene-eval", str(s), *tex_flag],
+         f"_scene{s}" + ("_tex" if args.textured else ""))
+        for s in args.scenes
+    ]
+    if args.ood:
+        for k in ("warm_wall", "checker_wall", "stripe_bright"):
+            jobs.append((f"ood_{k}", ["--scene-ood", k], f"_ood_{k}"))
+    for name, extra, suffix in jobs:
         label = f"{args.label}_{name}"
         payload = run_eval(base + extra, label, label + suffix)
         rows.append((name, payload["caught"], payload["decided"],
