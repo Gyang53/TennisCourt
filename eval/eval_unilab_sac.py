@@ -19,6 +19,7 @@ Run from the repository root with the UniLab conda env (``ms``), and with
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,7 +29,23 @@ import torch
 from omegaconf import OmegaConf
 
 REPO = Path(__file__).resolve().parents[1]
-UNILAB_CONF = Path("/home/yangg/data/dev/UniLab/src/unilab/conf/sac")
+def _unilab_conf() -> Path:
+    """UniLab's SAC config dir: ``$UNILAB_CONF``, the installed package, or the dev tree."""
+    env = os.environ.get("UNILAB_CONF")
+    if env:
+        return Path(env)
+    try:
+        import unilab
+
+        p = Path(unilab.__file__).resolve().parent / "conf" / "sac"
+        if p.is_dir():
+            return p
+    except Exception:
+        pass
+    return Path("/home/yangg/data/dev/UniLab/src/unilab/conf/sac")
+
+
+UNILAB_CONF = _unilab_conf()
 
 
 class SACActor(torch.nn.Module):

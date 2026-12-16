@@ -37,6 +37,7 @@ raised one (vmax 5.0/5.5/3.6, accel 8, decel 6, yaw_accel 4.5).
 from __future__ import annotations
 
 import argparse
+import os
 import math
 import sys
 import time
@@ -47,7 +48,23 @@ import torch
 from omegaconf import OmegaConf
 
 REPO = Path(__file__).resolve().parents[1]
-UNILAB_CONF = Path("/home/yangg/data/dev/UniLab/src/unilab/conf/sac")
+def _unilab_conf() -> Path:
+    """UniLab's SAC config dir: ``$UNILAB_CONF``, the installed package, or the dev tree."""
+    env = os.environ.get("UNILAB_CONF")
+    if env:
+        return Path(env)
+    try:
+        import unilab
+
+        p = Path(unilab.__file__).resolve().parent / "conf" / "sac"
+        if p.is_dir():
+            return p
+    except Exception:
+        pass
+    return Path("/home/yangg/data/dev/UniLab/src/unilab/conf/sac")
+
+
+UNILAB_CONF = _unilab_conf()
 
 # The task config points its terms at the repo-vendored ``catch_tasks`` module.
 sys.path.insert(0, str(REPO))
