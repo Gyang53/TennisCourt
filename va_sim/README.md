@@ -636,17 +636,25 @@ v2 仍远低于 v1 `vrl_scene`(95.3% clean),先继续训练再下结论;诊断�
   装在 `/usr/local/cuda`,warp 首次编译内核约 1–2 min。
 - `eval/teacher_baseline.py` / `eval/eval_unilab_sac.py` 的 UniLab conf 路径改为
   `$UNILAB_CONF` → 已安装 `unilab` 包 → 本机 dev 树,不再硬编码 `/home/yangg/...`。
-- 训练命令(mjwarp GPU 物理,32 envs × 128 步/轮 = 4096 env-step/轮,约 110 s/轮;
-  3 路相机 EGL 渲染是瓶颈,不是物理/梯度):
+- 训练命令(mjwarp GPU 物理,32 envs × 128 步/轮 = 4096 env-step/轮,约 110–150 s/轮;
+  3 路相机 EGL 渲染是瓶颈,不是物理/梯度;`--timebox` 是硬超时,`0` 会立刻退出,
+  要跑满 `--iters` 请给一个大于预计时长的秒数,如 86400):
 
 ```bash
 PATH=/usr/local/cuda/bin:$PATH PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
 ~/data/envs/vrl/bin/python va_sim/train_vrl.py \
   --arch v2 --backend mjwarp --stereo --no-grad-ckpt --bg-dr --dr --photo-aug \
   --bc-weight 5.0 --bc-warmup-iters 0 --lr 1e-4 --envs 32 --steps 128 \
-  --chunk-len 32 --chunk-envs 4 --epochs 4 --timebox 21600 \
+  --chunk-len 32 --chunk-envs 4 --epochs 3 --timebox 86400 --iters 400 \
   --radius 0.5 --serve-speed 12 16 --seed 0 --save-every 10 \
-  --init va_sim/runs/vrl_v2_stereo/ppo.pt --out va_sim/runs/vrl_v2_thor/ppo.pt
+  --init va_sim/runs/vrl_v2_thor/ppo_iter0010.pt --out va_sim/runs/vrl_v2_thor/ppo.pt
 ```
+
+(前 10 轮在 `--timebox 21600` 段完成,日志存 `train_seg1.log`;续跑段从 `ppo_iter0010.pt`
+开始跑满 400 轮;`epochs 3` 使 400 轮约 13–15 h 内完成。若需从头复现可把 `--init`
+换成 `va_sim/runs/vrl_v2_stereo/ppo.pt`。)
+- 系统组件:`jetson-stats 7.3.0`(`jtop`/`jetson_release`)、`cuda-nvcc-13-2`;
+  TensorRT/cuDNN/CUDA OpenCV 通过 NVIDIA Jetson apt 源安装
+  (`nvidia-opencv`、`tensorrt`、`libcudnn9-cuda-13` 等)。
 
 运行产物:`va_sim/runs/vrl_v2_thor/{train.log,metrics.json,ppo.pt,ppo_iter*.pt}`。
