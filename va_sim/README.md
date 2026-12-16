@@ -628,3 +628,25 @@ GPU 物理(`tc_catch_wheel_narrow/mjwarp`,需 CUDA + nvcc/warp);相机仍用 MuJ
 v2 仍远低于 v1 `vrl_scene`(95.3% clean),先继续训练再下结论;诊断指标:
 `near_px/sl_px/sr_px ≈ 0.65 px`,stereo 深度误差 `st_m ≈ 0.127 m`,3D 头 `b3d_m ≈ 0.5–0.7 m`。
 复现/续训命令见 `va_sim/train_vrl.py` docstring;评测 `eval_va.py --vrl <ckpt> --backend mjwarp`。
+
+### Thor (JetPack 7.x / CUDA 13.2 / aarch64) 续训
+
+- 环境:`~/data/envs/vrl`(torch 2.11.0+cu130、mujoco 3.11.0、warp-lang 1.16.0、
+  mujoco-warp 3.11.0、unilab 以 editable 装在 `~/data/dev/UniLab`);`cuda-nvcc-13-2`
+  装在 `/usr/local/cuda`,warp 首次编译内核约 1–2 min。
+- `eval/teacher_baseline.py` / `eval/eval_unilab_sac.py` 的 UniLab conf 路径改为
+  `$UNILAB_CONF` → 已安装 `unilab` 包 → 本机 dev 树,不再硬编码 `/home/yangg/...`。
+- 训练命令(mjwarp GPU 物理,32 envs × 128 步/轮 = 4096 env-step/轮,约 110 s/轮;
+  3 路相机 EGL 渲染是瓶颈,不是物理/梯度):
+
+```bash
+PATH=/usr/local/cuda/bin:$PATH PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
+~/data/envs/vrl/bin/python va_sim/train_vrl.py \
+  --arch v2 --backend mjwarp --stereo --no-grad-ckpt --bg-dr --dr --photo-aug \
+  --bc-weight 5.0 --bc-warmup-iters 0 --lr 1e-4 --envs 32 --steps 128 \
+  --chunk-len 32 --chunk-envs 4 --epochs 4 --timebox 21600 \
+  --radius 0.5 --serve-speed 12 16 --seed 0 --save-every 10 \
+  --init va_sim/runs/vrl_v2_stereo/ppo.pt --out va_sim/runs/vrl_v2_thor/ppo.pt
+```
+
+运行产物:`va_sim/runs/vrl_v2_thor/{train.log,metrics.json,ppo.pt,ppo_iter*.pt}`。
