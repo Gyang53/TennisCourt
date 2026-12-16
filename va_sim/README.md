@@ -653,8 +653,13 @@ PATH=/usr/local/cuda/bin:$PATH PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
 (前 10 轮在 `--timebox 21600` 段完成,日志存 `train_seg1.log`;续跑段从 `ppo_iter0010.pt`
 开始跑满 400 轮;`epochs 3` 使 400 轮约 13–15 h 内完成。若需从头复现可把 `--init`
 换成 `va_sim/runs/vrl_v2_stereo/ppo.pt`。)
-- 系统组件:`jetson-stats 7.3.0`(`jtop`/`jetson_release`)、`cuda-nvcc-13-2`;
-  TensorRT/cuDNN/CUDA OpenCV 通过 NVIDIA Jetson apt 源安装
-  (`nvidia-opencv`、`tensorrt`、`libcudnn9-cuda-13` 等)。
+- 系统组件(Thor,已实测):`jetson-stats 7.3.0`(`jtop`/`jetson_release`)、
+  `cuda-nvcc-13-2`(CUDA 13.2.86)、TensorRT 11.4.1.31(python `tensorrt` + `trtexec`)、
+  cuDNN 9.20.0、OpenCV 4.14.0 **with CUDA**(从源码构建到 `/usr/local`,系统
+  `/usr/bin/python3` 可 `import cv2`, `cv2.cuda.getCudaEnabledDeviceCount()==1`;
+  训练 venv `~/data/envs/vrl` 未链接 cv2,避免 numpy 2.x 与系统 numpy 1.x 的 ABI 冲突;
+  仓库脚本不使用 cv2)。`jetson_release` 的 Libraries 行现在显示全部上述版本。
+  注意 NVIDIA apt 源已从 `repo.download.nvidia.com` 切到 `repo.download.nvidia.cn`
+  (备份 `/tmp/nvidia-l4t-apt-source.list.bak`)。
 
 运行产物:`va_sim/runs/vrl_v2_thor/{train.log,metrics.json,ppo.pt,ppo_iter*.pt}`。
