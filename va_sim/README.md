@@ -602,3 +602,29 @@ missed 几乎不变)→ 召回是架构/数据问题。结论:**背景鲁棒性�
 下一步杠杆(按性价比):①远场召回(15–30 m 带专用头/更高分辨率/时序积分);
 ②跟踪跨缺失滑行(EKF coast,防重播种);③惰性加载后全量 600 局训练。
 验收门:`va_sim/gate.py --detector <ckpt> --stereo`(注:eval_va 的 --detector 需配 --stereo)。
+
+## 里程碑 T:VRL v2 纯视觉循环策略 + mjwarp 后端(2026-12-15/16)
+
+`train_vrl.py --arch v2`(默认)重写为纯视觉循环策略:actor 只吃像素 + 6 维本体
+(位置/速度/航向),12 维特权球状态只进训练期非对称 critic;每路相机 6 通道
+`[cur-0.5, cur-prev]` 经 GroupNorm CNN + top-k 空间读出(13 维),带 2D 热图定位辅助损失
+和 GRU 隐状态上的 3D 弹道辅助头;支持近场 + 远场(`--far`)或双目(`--stereo`,
+0.60 m 基线,2×212×480 带,可选 `--stereo-world-frame` 9 维几何)。新增 `va_sim/dr_bg.py`:
+不重编译 XML 的动态程序化贴图背景 DR(`--bg-dr`),`va_sim/dr_scene.py` 加贴图变体与
+OOD 预设(`--scene-textured` / `--scene-ood`)。
+
+**新增 `--backend {mujoco,mjwarp}`**(`eval_va.py` 与 `train_vrl.py`):`mjwarp` 走 UniLab
+GPU 物理(`tc_catch_wheel_narrow/mjwarp`,需 CUDA + nvcc/warp);相机仍用 MuJoCo 静态渲染
+模型 + `PhysicsStateApplier` 回放快照。meta 记录 backend/task。
+
+12-14 v2 记录(32 局/格冷启动,r0.5,12–16 m/s):
+
+| run | 迭代/wall | clean | s7 | s13 | s0 | OOD warm/checker/stripe |
+|---|---|---|---|---|---|---|
+| `vrl_v2_bgdr` | 115 it / 30 min | 21.9% | 28.1 | 25.0 | 21.9 | 21.9 / 25.0 / 21.9 |
+| `vrl_v2_bgdr_cont` | 160 it / 40 min | 40.6% | 40.6 | 34.4 | 34.4 | 18.8 / 34.4 / 34.4 |
+| `vrl_v2_stereo` | 132 it / 55 min | **43.8%** | 40.6 | 34.4 | 40.6 | **50.0** / 34.4 / 31.3 |
+
+v2 仍远低于 v1 `vrl_scene`(95.3% clean),先继续训练再下结论;诊断指标:
+`near_px/sl_px/sr_px ≈ 0.65 px`,stereo 深度误差 `st_m ≈ 0.127 m`,3D 头 `b3d_m ≈ 0.5–0.7 m`。
+复现/续训命令见 `va_sim/train_vrl.py` docstring;评测 `eval_va.py --vrl <ckpt> --backend mjwarp`。
