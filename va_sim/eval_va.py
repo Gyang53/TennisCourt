@@ -1642,6 +1642,8 @@ def main() -> None:
     ap.add_argument("--scene-ood", choices=("warm_wall", "checker_wall", "stripe_bright"),
                     default=None,
                     help="evaluate on a hard held-out OOD preset scene")
+    ap.add_argument("--scene-file", type=Path, default=None,
+                    help="evaluate on an explicit scene XML (overrides --scene-eval/--scene-ood)")
     args = ap.parse_args()
 
     started = time.perf_counter()
@@ -1671,7 +1673,13 @@ def main() -> None:
     scene_file = None
     scene_desc = None
     scene_id = None
-    if args.scene_ood is not None:
+    if args.scene_file is not None:
+        if args.scene_eval is not None or args.scene_ood is not None:
+            sys.exit("--scene-file excludes --scene-eval/--scene-ood.")
+        scene_file = Path(args.scene_file)
+        scene_desc = f"custom scene {scene_file}"
+        scene_id = scene_file.stem
+    elif args.scene_ood is not None:
         from dr_scene import ood_variant
 
         variant = ood_variant(args.scene_ood)
