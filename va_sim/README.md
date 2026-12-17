@@ -663,3 +663,35 @@ PATH=/usr/local/cuda/bin:$PATH PYTHONNOUSERSITE=1 MUJOCO_GL=egl \
   (备份 `/tmp/nvidia-l4t-apt-source.list.bak`)。
 
 运行产物:`va_sim/runs/vrl_v2_thor/{train.log,metrics.json,ppo.pt,ppo_iter*.pt}`。
+
+
+## 里程碑 U:Thor mjwarp v2 续训 400 轮(2026-12-16/17)
+
+从 `vrl_v2_stereo/ppo.pt` 经 `ppo_iter0010.pt` 续训:mjwarp 后端、stereo + bg-dr + dr +
+photo-aug、`--bc-weight 5.0 --bc-warmup-iters 0 --lr 1e-4`、32 envs × 128 步、
+`--chunk-envs 4 --epochs 3`、`--iters 400`;共 10,885 局、抓 2105(随机策略累计 **19.3%**),
+wall 53,869 s(14.96 h,Thor 上约 130–137 s/轮),`ppo_best.pt` 在约第 285 轮(滚动率峰值)。
+
+训练内速度曲线(每 40 轮滚动):12.0% → 15.0 → 16.6 → 17.6 → 19.5 → 21.0 → **25.2%(240-279)**
+→ 23.8 → 23.2 → 19.6%(360-399);末段退化,最终 `ppo.pt`(iter 400)不是最好。
+感知辅助指标最终:`b3d_m` 3.66→0.61 m、`near_px/sl_px/sr_px ≈ 0.6 px`、entropy −1.69→−1.59。
+
+冷启动评测(32 局/格,pool3000,r0.5,12–16 m/s,envs 8 × 4 批):
+
+| checkpoint | 后端 | clean | s7 | s13 | s0 | OOD warm | checker | stripe |
+|---|---|---|---|---|---|---|---|---|
+| `vrl_v2_stereo`(起点) | mujoco | 43.8% (14/32) | 40.6 | 34.4 | 40.6 | **50.0** | 34.4 | 31.3 |
+| `vrl_v2_thor/ppo_best.pt`(~iter285) | mujoco | **53.1%** (17/32) | **53.1** | **59.4** | **56.2** | 28.1 | **56.2** | **56.2** |
+| `vrl_v2_thor/ppo.pt`(iter400) | mujoco | 28.1% (9/32) | — | — | — | — | — | — |
+| `vrl_v2_thor/ppo_best.pt` | mjwarp(Thor) | **40.6%** (13/32) | — | — | — | — | — | — |
+| `vrl_v2_thor/ppo.pt` | mjwarp(Thor) | 21.9% (7/32) | — | — | — | — | — | — |
+| `vrl_v2_stereo` | mjwarp(Thor) | 18.8% (6/32) | — | — | — | — | — | — |
+
+**结论:**
+1. **`ppo_best.pt` 是本次训练的最佳产物**:比起点 clean +9.3 点,场景 7/13/0 +12.5/+25.0/+15.6,
+   OOD checker/stripe +21.8/+24.9;唯一回退是 `warm_wall`(50.0→28.1)。终点 `ppo.pt` 已退化,应丢弃。
+2. **mjwarp 与 mujoco 评测不能直接横比 v2 策略**:同一 `vrl_v2_stereo` checkpoint 在 mujoco 43.8%、
+   mjwarp 21.9%(本机;Thor 18.8%)。诊断显示相机渲染几乎一致(帧差 ~0.02/255)、零动作球路
+   0.8 s 内差 <1 cm、驱动响应 1 s 内差 <1 mm;差异来自落地反弹后 ~3 cm/s 的速度差在末端
+   5 cm 裕度处翻转结果(`cage_min` 多处 0.02–0.09 m)。比较训练前后必须用同一后端;
+   mjwarp 训练的策略能迁移回 mujoco(40.6→53.1%)。
