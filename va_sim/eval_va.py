@@ -205,8 +205,11 @@ class VACam:
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
+        import detect as det
+
         self.height, self.width = int(height), int(width)
         self.bg_dr = bg_dr
+        self.fovy = float(det.FOVY)
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         if self.bg_dr is not None:
             from dr_bg import inject_bg_spec
@@ -215,8 +218,8 @@ class VACam:
         cam = spec.body("base").add_camera()
         cam.name = "VACam"
         cam.pos = (0.0, -0.24, 0.52)
-        cam.fovy = 26.0
-        pitch = math.radians(10.0)
+        cam.fovy = self.fovy
+        pitch = det.CAM_PITCH
         cam.quat = _quat_from_xyaxes((-1.0, 0.0, 0.0),
                                     (0.0, math.sin(pitch), math.cos(pitch)))
         self.model = spec.compile()
@@ -255,7 +258,7 @@ class VACam:
         d = np.einsum("nji,nj->ni", self.last_cam_xmat, points_w - self.last_cam_xpos)
         s = -d[:, 2]
         safe_s = np.where(s > 1e-6, s, 1.0)
-        f = self.height / (2.0 * math.tan(math.radians(26.0) / 2.0))
+        f = self.height / (2.0 * math.tan(math.radians(self.fovy) / 2.0))
         u = self.width / 2.0 + f * d[:, 0] / safe_s
         v = self.height / 2.0 - f * d[:, 1] / safe_s
         return u, v, s
@@ -273,21 +276,28 @@ class FarCam:
     0.23 MB/frame instead of 3.7 MB.
     """
 
-    CROP = (440, 1080)  # rows of the 1080p render: 25 m -> ~3 m incl. the bounce
+    # Ball band rows now come from ``detect.CROP`` (HL8046 geometry); kept as
+    # a None sentinel for callers that used to read the class attribute.
+    CROP = None
 
-    def __init__(self, env, height: int = 1080, width: int = 1920, pool: int = 4,
+    def __init__(self, env, height: int | None = None, width: int | None = None, pool: int = 4,
                  crop=None, bg_dr=None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
+        import detect as det
+
+        if height is None or width is None:
+            height, width = det.H, det.W
         self.raw_h, self.raw_w = int(height), int(width)
         self.pool = int(pool)
         self.bg_dr = bg_dr
+        self.fovy = float(det.FOVY)
         if crop is None:
             # the ball band, scaled with the render height (the band is a set of
             # view angles, so the rows scale with the resolution)
-            scale = self.raw_h / 1080.0
-            crop = (int(round(self.CROP[0] * scale)), self.raw_h)
+            scale = self.raw_h / float(det.H)
+            crop = (int(round(det.CROP[0] * scale)), int(round(det.CROP[1] * scale)))
         self.crop = (int(crop[0]), int(crop[1]))
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         if self.bg_dr is not None:
@@ -300,8 +310,8 @@ class FarCam:
         cam = spec.body("base").add_camera()
         cam.name = "VAFarCam"
         cam.pos = (0.0, -0.24, 0.52)
-        cam.fovy = 26.0
-        pitch = math.radians(10.0)
+        cam.fovy = self.fovy
+        pitch = det.CAM_PITCH
         cam.quat = _quat_from_xyaxes((-1.0, 0.0, 0.0),
                                     (0.0, math.sin(pitch), math.cos(pitch)))
         self.model = spec.compile()
@@ -347,7 +357,7 @@ class FarCam:
         d = np.einsum("nji,nj->ni", self.last_cam_xmat, points_w - self.last_cam_xpos)
         s = -d[:, 2]
         safe_s = np.where(s > 1e-6, s, 1.0)
-        f = self.raw_h / (2.0 * math.tan(math.radians(26.0) / 2.0))
+        f = self.raw_h / (2.0 * math.tan(math.radians(self.fovy) / 2.0))
         u_raw = self.raw_w / 2.0 + f * d[:, 0] / safe_s
         v_raw = self.raw_h / 2.0 - f * d[:, 1] / safe_s
         if self.pool == 1:
@@ -417,10 +427,11 @@ class StereoCam:
 
 
 class FastStereoCam:
-    """Rectified stereo pair on the base front edge at training resolution (360x480 -> 212x480).
+    """Rectified stereo pair on the base front edge at training resolution.
 
-    Uses the exact geometry from ``va_sim/detect.py`` (baseline 0.60 m, fovy 26 deg,
-    10 deg pitch) rendered into a cropped band whose height is a multiple of 4.
+    Uses the exact geometry from ``va_sim/detect.py`` (HL8046 2592x1944 lens,
+    fovy 57.1 deg, baseline 0.60 m, 10 deg pitch) rendered into a cropped ball
+    band whose height is a multiple of 4.
     """
 
     def __init__(self, env, height: int = 360, width: int = 480, crop=None, bg_dr=None):
@@ -435,12 +446,12 @@ class FastStereoCam:
         self.fovy = float(det.FOVY)
         self.baseline = float(det.BASELINE)
         if crop is None:
-            scale = self.raw_h / 1080.0
-            c0 = int(round(FarCam.CROP[0] * scale))
-            c1 = self.raw_h
+            scale = self.raw_h / float(det.H)
+            c0 = int(round(det.CROP[0] * scale))
+            c1 = min(self.raw_h, int(round(det.CROP[1] * scale)))
             h = c1 - c0
             h_even = h - (h % 4)
-            crop = (c1 - h_even, c1)
+            crop = (c0, c0 + h_even)
         self.crop = (int(crop[0]), int(crop[1]))
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         if self.bg_dr is not None:
@@ -1762,14 +1773,16 @@ def main() -> None:
                 f"{args.motion_tau:g})" if det_mode == "motion"
                 else "colour threshold" if args.detector is None
                 else f"learned {args.detector}")
-        print(f"stereo detector: two {1920}x{1080} views, baseline "
-              f"{2*0.30:.2f} m, band rows {440}..{1080}, {kind}")
+        from detect import W as cam_w, H as cam_h, CROP as cam_crop
+        print(f"stereo detector: two {cam_w}x{cam_h} views (HL8046), baseline "
+              f"{2*0.30:.2f} m, band rows {cam_crop[0]}..{cam_crop[1]}, {kind}")
     if dr is not None:
         print(f"domain randomisation seed {args.dr_eval} strength "
               f"{args.dr_strength}"
               + (" (photo only: no camera pose jitter)" if args.dr_photo_only else ""))
     if source.visual:
-        print(f"camera VACam fovy 26  frames T={source.T} {source.H}x{source.W} (HxW)" +
+        from detect import FOVY as cam_fovy
+        print(f"camera VACam fovy {cam_fovy:g}  frames T={source.T} {source.H}x{source.W} (HxW)" +
               ("" if control in (None, "action") else f"  control={control}") +
               ("" if args.ball_state == "full" else
                f"  state ball channels 6-11 = {args.ball_state}"))

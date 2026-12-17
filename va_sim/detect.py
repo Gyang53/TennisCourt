@@ -1,12 +1,13 @@
 """Detection front-end: a stereo pair on the base -> 3D ball track -> controller.
 
-Two parallel-axis cameras 0.6 m apart (base x = +-0.30 m) at 1080p, 26 deg fovy,
-the same viewpoint height/pitch as ``VACam``.  The ball is found by a colour
-threshold in each view (the sim's ball is the only yellow object), the blob
-centroid is refined with the intensity-weighted first moment, and the two rays
-give a metric 3D point -- monocular range from the ball's apparent radius is
-unusable (measured +20..60 % error, 2-4 px blobs at 10-25 m), the 0.6 m baseline
-is what makes the depth observable at all (d = f * B / disparity).
+Two parallel-axis HL8046 modules 0.6 m apart (base x = +-0.30 m), 2592x1944,
+57.1 deg vertical FOV (documented D85/H72/V57.1), 10 deg up pitch.  The ball is
+found by a colour threshold in each view (the sim's ball is the only yellow
+object), the blob centroid is refined with the intensity-weighted first moment,
+and the two rays give a metric 3D point -- monocular range from the ball's
+apparent radius is unusable (measured +20..60 % error, 2-4 px blobs at 10-25 m),
+the 0.6 m baseline is what makes the depth observable
+(d = f * B / disparity).
 
 ``BallTracker`` is a constant-velocity Kalman filter with the known gravity as a
 control input.  The drag is left to the process noise: over the 0.3-0.5 s
@@ -14,9 +15,9 @@ smoothing window it is small, and the long-range prediction is done by
 ``online_teacher.predict_targets`` (the teacher's fitted drag model) from the
 filtered position/velocity.
 
-Measured pixel size of the ball (6.7 cm) at 1080p / 2339 px focal: 7.8 px @20 m,
-15.7 @10 m, 31.3 @5 m.  Depth resolution (1 px centroid noise) is
-d^2 / (f * B): 0.29 m @20 m, 0.07 @10 m, 0.018 @5 m.
+Ball pixel size (6.7 cm) at full 2592x1944 / ~1786 px focal: ~6.0 px @20 m,
+12 @10 m, 24 @5 m.  Depth resolution (1 px centroid noise) is
+d^2 / (f * B): 0.37 m @20 m, 0.093 @10 m, 0.023 @5 m.
 """
 
 from __future__ import annotations
@@ -35,12 +36,23 @@ for _p in (REPO, REPO / "eval", REPO / "va_sim"):
 
 import goals as gs  # noqa: E402
 
-# camera geometry (same lens as VACam/VAFarCam, mounted on the base front edge)
-W, H = 1920, 1080
-FOVY = 26.0
-F_PX = H / (2.0 * math.tan(math.radians(FOVY) / 2.0))
+# HL8046 PD camera module (drawing HL8046 PD A0, 2026-10-30, page 1):
+#   OG05B20 1/2.53", 2592x1944, EFL 3.9 mm, F/2.8, FOV D85/H72/V57.1,
+#   TV distortion <0.5%, fixed focus 1.5 m (DOF 0.68 m..INF).
+# The simulator uses an ideal distortion-free pinhole; pixel pitch is not in
+# the PDF (~2.18 um derived from EFL/FOV/array) and intrinsics are taken from
+# the vertical FOV.  Two identical modules are mounted at +-BASE_LATERAL.
+W, H = 2592, 1944
+FOVY = 57.1
+FOVX = 72.0
+FOVD = 85.0
+EFL_MM = 3.9
+FNO = 2.8
+F_PX = H / (2.0 * math.tan(math.radians(FOVY) / 2.0))  # ~1786 px
 CX, CY = W / 2.0, H / 2.0
-CROP = (440, 1080)                    # the band that holds the ball from 25 m in
+# Ball band [row0, row1) at full 2592x1944: teacher rollouts put ball rows at
+# 360..1474 under the 10 deg mount pitch; keep margins outside both ends.
+CROP = (300, 1650)
 BASE_LATERAL = 0.30                   # camera x offset in the base frame
 BASELINE = 2.0 * BASE_LATERAL
 CAM_PITCH = math.radians(10.0)

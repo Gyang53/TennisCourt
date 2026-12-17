@@ -63,7 +63,7 @@ def build_custom(pos, xa, ya, fovy):
 C,S = np.cos(np.radians(10)), np.sin(np.radians(10))
 CAM_POS = (0.0, -0.24, 0.52)
 CAM_X = (-1,0,0); CAM_Y = (0,S,C)
-CAM_FOVY = 26.0
+CAM_FOVY = 57.1
 m2 = build_custom(CAM_POS, CAM_X, CAM_Y, CAM_FOVY)
 d2 = mujoco.MjData(m2)
 cid = mujoco.mj_name2id(m2, mujoco.mjtObj.mjOBJ_CAMERA, 'VACam')

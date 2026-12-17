@@ -695,3 +695,27 @@ wall 53,869 s(14.96 h,Thor 上约 130–137 s/轮),`ppo_best.pt` 在约第 285 �
    0.8 s 内差 <1 cm、驱动响应 1 s 内差 <1 mm;差异来自落地反弹后 ~3 cm/s 的速度差在末端
    5 cm 裕度处翻转结果(`cage_min` 多处 0.02–0.09 m)。比较训练前后必须用同一后端;
    mjwarp 训练的策略能迁移回 mujoco(40.6→53.1%)。
+
+## 里程碑 V:相机参数对齐真实 HL8046(2026-12-17)
+
+按模组图纸 `HL8046 PD 结构图 20261030.pdf`(第 1 页参数表)替换仿真相机:
+OG05B20 1/2.53"、**2592×1944**、EFL 3.9 mm、F/2.8、FOV **D85/H72/V57.1**;
+`va_sim/detect.py` 现在 `W,H=2592,1944`, `FOVY=57.1`, `F_PX≈1786`, `CROP=(300,1650)`
+(ball 在 teacher rollout 里 rows 360–1474,留 margin);`VACam`/`FarCam`/`StereoCam`/
+`FastStereoCam` 全部改用该 fovy 与 crop 比例,`eval_va.project_world` 不再硬编码 26°;
+`train_vrl` 的 v2 meta 记录 `cam_pitch_deg/cam_xy/stereo_fovy/stereo_baseline` 并用之
+算世界坐标(不再硬编码 10°/-0.28/+0.75);`collect.py`/`probe_*` 相机常量同步。
+仿真仍是理想针孔:未建模 TV 畸变(<0.5%)、定焦/景深(1.5 m,0.68 m~INF)、
+CRA/相对照度 67%、传感器噪声/RAW Bayer。安装位姿/基线与 PDF 无关,沿用仿真假设
+(双目 ±0.30 m 基线 0.60 m,前缘 y=-0.28,z=0.75,上仰 10°;PDF 为单模块且不含安装孔位)。
+
+全分辨率双目样例图(本地,球在 11.9 m 处约 10 px):
+`va_sim/camera_samples/HL8046_left_2592x1944.png`、
+`HL8046_right_2592x1944.png`、缩略拼图 `HL8046_pair_preview_648x486_each.png`。
+
+对齐后的 Thor 重训(从 `vrl_v2_thor/ppo_best.pt` 权重迁移,67/67 键):
+mjwarp 后端、stereo + bg-dr + dr + photo-aug,`--envs 16 --steps 64 --epochs 2`
+(2x 训练渲染分辨率 972×729 -> band 504×972,近场 512×384),`--iters 400 --timebox 86400`:
+产物 `va_sim/runs/vrl_v2_thor_hl8046/`。注意 2592×1944 全分辨率每步渲染+CNN 太慢
+(实测 16 envs×64 steps×1 epoch 在 972×729 已 113 s/轮),训练流使用 0.375× 下采样
+但保持 4:3 画幅、57.1° FOV 与相同像素角度;真实部署时需同样下采样/裁剪。

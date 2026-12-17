@@ -5,9 +5,9 @@ teacher from ``eval/online_teacher.py`` closes the loop at 50 Hz, and two
 in-memory cameras on ``base`` render every control step from the same viewpoint
 (``pos`` (0,-0.24,0.52), forward -X, pitched 10 deg up):
 
-- ``VACam``   fovy 26, 256x192 RGB -> ``img/``            (near stream, q90)
-- ``VAFarCam`` fovy 26, 1920x1080 -> crop rows [200:840] -> ``img_far/``
-              (1920x640 band, q84).  At 1080p a 20 m ball is ~8 px, so the ball
+- ``VACam``   HL8046 fovy 57.1, 256x192 RGB -> ``img/``    (near stream, q90)
+- ``VAFarCam`` HL8046 fovy 57.1, 2592x1944 -> crop rows [300:1650] -> ``img_far/``
+              (2592x1350 band, q84).  At 5 MP a 20 m ball is ~6 px, so the ball
               is tracked from the serve onward, not just the last 0.5 s.
 
 Everything follows the verified recipes in ``va_sim/API_NOTES.md``.
@@ -82,19 +82,17 @@ STATE_DIM = 12
 FRAME_STACK_T = 4
 
 W, H = 256, 192
-FOVY = 26.0
+FOVY = 57.1
 CAM_POS = (0.0, -0.24, 0.52)
 CAM_PITCH_DEG = 10.0
 XML = REPO / "assets" / "tennis_catch_wheel" / "scene_wheel.xml"
 
-#: far stream: same viewpoint as ``VACam`` rendered at 1080p and cropped to the
-#: vertical band that holds the ball from the serve (~25 m) down to ~0.5 m.
-FAR_W, FAR_H = 1920, 1080
-FAR_FOVY = 26.0
-FAR_CROP = (440, 1080)                # rows [440, 1080) -> 1920x640 band: from
-                                      # 25 m down to ~3 m including the bounce
-                                      # (the [200:840) band cut the low bounce
-                                      # frames for ~20 steps)
+#: far stream: same viewpoint as ``VACam`` rendered at the HL8046 2592x1944
+#: sensor size and cropped to the vertical band that holds the ball from the
+#: serve (~25 m) down to the catch.
+FAR_W, FAR_H = 2592, 1944
+FAR_FOVY = 57.1
+FAR_CROP = (300, 1650)                # rows [300, 1650) -> 2592x1350 band
 FAR_BAND_H = FAR_CROP[1] - FAR_CROP[0]
 NEAR_JPEG_Q = 90
 FAR_JPEG_Q = 84

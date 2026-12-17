@@ -12,7 +12,7 @@ def quat_xy(xa,ya):
     R=np.stack([x,y,z],1); q=np.zeros(4); mujoco.mju_mat2Quat(q,R.reshape(-1)); return q
 spec=mujoco.MjSpec.from_file(XML)
 cam=spec.body('base').add_camera(); cam.name='VACam'
-cam.pos=np.array([0.0,-0.24,0.52]); cam.fovy=26.0; cam.quat=quat_xy((-1,0,0),(0,S,C))
+cam.pos=np.array([0.0,-0.24,0.52]); cam.fovy=57.1; cam.quat=quat_xy((-1,0,0),(0,S,C))
 m=spec.compile(); d=mujoco.MjData(m)
 gid=mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,'ball')
 NQ,NV=m.nq,m.nv

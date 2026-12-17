@@ -241,7 +241,10 @@ class VRLPolicyV2(nn.Module):
         self.stereo_h = int(meta.get("stereo_h", 212))
         self.stereo_w = int(meta.get("stereo_w", 480))
         self.baseline = float(meta.get("stereo_baseline", 0.60))
-        self.stereo_fovy = float(meta.get("stereo_fovy", 26.0))
+        self.stereo_fovy = float(meta.get("stereo_fovy", 57.1))
+        self.cam_pitch = math.radians(float(meta.get("cam_pitch_deg", 10.0)))
+        cam_xy = meta.get("cam_xy", (-0.28, 0.75))
+        self.cam_xy = (float(cam_xy[0]), float(cam_xy[1]))
         self.gru_dim = int(meta.get("hidden", 256))
         self._meta = dict(meta)
 
@@ -312,11 +315,12 @@ class VRLPolicyV2(nn.Module):
                 raise ValueError('prop_6 is required when stereo_world=True')
             prop_6 = prop_6[:, :6]
             sin_y, cos_y = prop_6[:, 4], prop_6[:, 5]
-            cam_pitch = math.radians(10.0)
+            cam_pitch = self.cam_pitch
             cp, sp = math.cos(cam_pitch), math.sin(cam_pitch)
+            cam_y, cam_z = self.cam_xy
             p_base_x = -x_cam
-            p_base_y = sp * y_cam - cp * depth_m - 0.28
-            p_base_z = cp * y_cam + sp * depth_m + 0.75
+            p_base_y = sp * y_cam - cp * depth_m + cam_y
+            p_base_z = cp * y_cam + sp * depth_m + cam_z
             rel_wx = cos_y * p_base_x - sin_y * p_base_y
             rel_wy = sin_y * p_base_x + cos_y * p_base_y
             rel_wz = p_base_z
@@ -605,15 +609,20 @@ def _train_v2(args, ev) -> None:
             raise SystemExit(
                 f"stereo band {stereo_cam.h}x{stereo_cam.w} must be divisible by 4")
         sh, sw = int(stereo_cam.h), int(stereo_cam.w)
+        import detect as det
+
         meta["stereo_render"] = [int(args.stereo_height), int(args.stereo_width)]
         meta["stereo_crop"] = [int(stereo_cam.crop[0]), int(stereo_cam.crop[1])]
         meta["stereo_h"] = sh
         meta["stereo_w"] = sw
-        meta["stereo_baseline"] = 0.60
-        meta["stereo_fovy"] = 26.0
+        meta["stereo_baseline"] = float(det.BASELINE)
+        meta["stereo_fovy"] = float(det.FOVY)
+        meta["cam_pitch_deg"] = math.degrees(float(det.CAM_PITCH))
+        meta["cam_xy"] = [float(det.CAM_XY[0]), float(det.CAM_XY[1])]
         meta["grad_ckpt"] = (not args.no_grad_ckpt)
         print(f"[vrl-v2] stereo band rows {stereo_cam.crop} -> 2x{sh}x{sw} "
-              f"(baseline=0.60m, fovy=26.0)", flush=True)
+              f"(HL8046 {det.W}x{det.H}, baseline={det.BASELINE:.2f}m, "
+              f"fovy={det.FOVY:g})", flush=True)
     elif args.far:
         far_cam = ev.FarCam(env, height=far_h_req, width=far_w_req, pool=1, bg_dr=bg_dr)
         # Ensure band height & width divide (far_pool2 * 4) for CamEncoder's 4x downsample
