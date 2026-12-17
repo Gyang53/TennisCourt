@@ -23,6 +23,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -107,6 +108,7 @@ def main() -> None:
     stereo_cam = None
     try:
         env, state = ev.make_env(cfg, override, 1)
+        attach(env)
         import catch_tasks.manager_terms as met
 
         if args.stereo:
@@ -205,7 +207,17 @@ def main() -> None:
                     ids = torch.as_tensor(
                         np.flatnonzero(ended), dtype=torch.int64, device=env.device
                     )
-                    env.reset(ids)
+                    reset_result = env.reset(ids)
+                    obs_reset = reset_result[0] if isinstance(reset_result, tuple) else reset_result
+                    if isinstance(obs_reset, dict):
+                        fresh = obs_reset["obs"]
+                    elif hasattr(obs_reset, "obs"):
+                        ob = obs_reset.obs
+                        fresh = ob["obs"] if isinstance(ob, dict) else ob
+                    else:
+                        fresh = obs_reset
+                    fresh = torch.as_tensor(fresh, device=env.device)
+                    state = SimpleNamespace(obs={"obs": fresh})
                     if ring is not None:
                         ring.reset(np.flatnonzero(ended))
                     if far_ring is not None:
