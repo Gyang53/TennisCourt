@@ -201,7 +201,7 @@ def _quat_from_xyaxes(x_axis, y_axis):
 class VACam:
     """In-memory VACam (API_NOTES section 6) rendering the env's physics snapshots."""
 
-    def __init__(self, env, height: int, width: int, bg_dr=None):
+    def __init__(self, env, height: int, width: int, bg_dr=None, fovy: float | None = None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
@@ -209,7 +209,7 @@ class VACam:
 
         self.height, self.width = int(height), int(width)
         self.bg_dr = bg_dr
-        self.fovy = float(det.FOVY)
+        self.fovy = float(det.FOVY if fovy is None else fovy)
         spec = mujoco.MjSpec.from_file(str(get_scene_file() or BASE_SCENE))
         if self.bg_dr is not None:
             from dr_bg import inject_bg_spec
@@ -281,7 +281,7 @@ class FarCam:
     CROP = None
 
     def __init__(self, env, height: int | None = None, width: int | None = None, pool: int = 4,
-                 crop=None, bg_dr=None):
+                 crop=None, bg_dr=None, fovy: float | None = None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
@@ -292,7 +292,7 @@ class FarCam:
         self.raw_h, self.raw_w = int(height), int(width)
         self.pool = int(pool)
         self.bg_dr = bg_dr
-        self.fovy = float(det.FOVY)
+        self.fovy = float(det.FOVY if fovy is None else fovy)
         if crop is None:
             # the ball band, scaled with the render height (the band is a set of
             # view angles, so the rows scale with the resolution)
@@ -434,7 +434,8 @@ class FastStereoCam:
     band whose height is a multiple of 4.
     """
 
-    def __init__(self, env, height: int = 360, width: int = 480, crop=None, bg_dr=None):
+    def __init__(self, env, height: int = 360, width: int = 480, crop=None, bg_dr=None,
+                 fovy: float | None = None):
         import mujoco
         from unilab.visualization.playback_state import PhysicsStateApplier
 
@@ -443,7 +444,7 @@ class FastStereoCam:
         self.det = det
         self.raw_h, self.raw_w = int(height), int(width)
         self.bg_dr = bg_dr
-        self.fovy = float(det.FOVY)
+        self.fovy = float(det.FOVY if fovy is None else fovy)
         self.baseline = float(det.BASELINE)
         if crop is None:
             scale = self.raw_h / float(det.H)
@@ -465,7 +466,7 @@ class FastStereoCam:
             cam = spec.body("base").add_camera()
             cam.name = name
             cam.pos = (float(lateral), det.CAM_XY[0], det.CAM_XY[1])
-            cam.fovy = det.FOVY
+            cam.fovy = self.fovy
             cam.quat = _quat_from_xyaxes(tuple(det.X_CAM), tuple(det.Y_CAM))
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
@@ -832,6 +833,10 @@ class VRLSource(ActionSource):
         self.T = 2 if self.is_v2 else int(T)
         self.H, self.W = int(H), int(W)
         self.stem = int(stem)
+        if self.is_v2:
+            self.fovy = float(self.meta.get("stereo_fovy", 57.1))
+        else:
+            self.fovy = float(self.meta.get("cam_fovy", 26.0))  # v1 legacy lens
         self.use_far = bool(getattr(policy, "far", False))
         self.use_stereo = bool(getattr(policy, "stereo", False))
         self.far_cam = None
@@ -869,6 +874,7 @@ class VRLSource(ActionSource):
                 height=int(meta["stereo_render"][0]),
                 width=int(meta["stereo_render"][1]),
                 crop=meta["stereo_crop"],
+                fovy=self.fovy,
             )
             self.stereo_cam.dr = getattr(self, "dr", None)
             return
@@ -879,7 +885,7 @@ class VRLSource(ActionSource):
             self.far_cam.close()
         self.far_cam = FarCam(env, height=int(meta["far_render"][0]),
                               width=int(meta["far_render"][1]), pool=1,
-                              crop=meta["far_crop"])
+                              crop=meta["far_crop"], fovy=self.fovy)
         self.far_cam.dr = getattr(self, "dr", None)
         self.far_pool2 = int(meta.get("far_pool2", 1 if self.is_v2 else 2))
 
@@ -1369,11 +1375,12 @@ def run_batch(source, cfg, override, params, envs: int, pool_seed: int, max_step
             stereo_cam = StereoCam(env)
             stereo_cam.dr = getattr(source, "dr", None)
         if source.visual:
-            camera = VACam(env, source.H, source.W)
+            camera = VACam(env, source.H, source.W, fovy=getattr(source, "fovy", None))
             camera.dr = getattr(source, "dr", None)
             if getattr(source, "needs_far", False):
                 far_ring = FrameRing(envs, source.T, source.far_h, source.far_w)
-                far_camera = FarCam(env, pool=source.far_pool)
+                far_camera = FarCam(env, pool=source.far_pool,
+                                    fovy=getattr(source, "fovy", None))
                 far_camera.dr = getattr(source, "dr", None)
         active = np.ones(envs, dtype=bool)
         stage = None

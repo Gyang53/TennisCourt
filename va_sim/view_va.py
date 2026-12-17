@@ -133,7 +133,7 @@ def main() -> None:
             stereo_cam = None
             if source.visual:
                 H, W = int(meta["H"]), int(meta["W"])
-                near_cam = ev.VACam(env, H, W)
+                near_cam = ev.VACam(env, H, W, fovy=getattr(source, "fovy", None))
                 far_cam = None
                 ring = ev.FrameRing(1, source.T, H, W)
                 far_ring = None
