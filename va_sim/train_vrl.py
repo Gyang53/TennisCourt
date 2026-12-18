@@ -560,7 +560,9 @@ def _train_v2(args, ev) -> None:
     far_every = args.far_every if args.far_every != 2 else 1
 
     cfg, override, params, act_cfg = ev.build_cfg(
-        args.seed, args.radius, args.serve_speed, phys_dr=args.dr_phys,
+        args.seed,
+        tuple(args.radius_range) if args.radius_range is not None else args.radius,
+        args.serve_speed, phys_dr=args.dr_phys,
         phys_seed=args.dr_seed, phys_strength=args.dr_phys_strength,
         backend=args.backend)
     env, state = ev.make_env(cfg, override, args.envs)
@@ -578,8 +580,10 @@ def _train_v2(args, ev) -> None:
     if args.dr:
         from dr import DomainRand
 
-        dr = DomainRand(args.dr_seed, strength=args.dr_strength)
-        print(f"[vrl-v2] photometric/cam DR seed={args.dr_seed} strength={args.dr_strength}",
+        dr = DomainRand(args.dr_seed, strength=args.dr_strength,
+                        photometric=not args.photo_aug)
+        print(f"[vrl-v2] photometric/cam DR seed={args.dr_seed} strength={args.dr_strength} "
+              f"photometric_cpu={not args.photo_aug}",
               flush=True)
 
     meta = {
@@ -593,7 +597,7 @@ def _train_v2(args, ev) -> None:
         "far_pool2": int(far_pool2),
         "far_every": int(far_every),
         "serve_speed": [float(v) for v in params.speed_range],
-        "radius": float(params.radius), "task": ev.TASK,
+        "radius": float(params.radius) if isinstance(params.radius, (int, float)) else [float(v) for v in params.radius], "task": ev.TASK,
         "backend": str(args.backend),
     }
 
@@ -782,6 +786,7 @@ def _train_v2(args, ev) -> None:
         last_far_u8 = None
 
         policy.eval()
+        diag_clamp = []
         for step in range(S):
             if step % chunk_len == 0:
                 h_chunk_inits[step // chunk_len] = h_gru
@@ -874,13 +879,22 @@ def _train_v2(args, ev) -> None:
             priv_12 = obs_cur.to(device, torch.float32)
             with torch.no_grad():
                 dist, value, h_gru = policy.step_dist_value(near_6, aux_6, priv_12, h_gru)
-                action = dist.sample().clamp(-1.0, 1.0)
+                raw = dist.sample()
+                action = raw.clamp(-1.0, 1.0)
+                diag_clamp.append(float((action != raw).float().mean().item()))
                 exec_action = action
                 if teacher is not None:
                     prior = teacher.act(env, state, np.ones(N, dtype=bool), None, None)
-                    d_ball = 5.0 * priv_12[:, 6:8].norm(dim=-1)
-                    w_bc = 1.0 + (args.terminal_bc_mult - 1.0) * torch.clamp(
-                        1.0 - d_ball / args.terminal_dist, 0.0, 1.0)
+                    if args.terminal_time > 0:
+                        t_rem = np.where(~teacher.goal_valid, np.inf,
+                                         teacher.goal_t - teacher.age)
+                        t_rem_t = torch.as_tensor(t_rem, device=device, dtype=torch.float32)
+                        w_bc = 1.0 + (args.terminal_bc_mult - 1.0) * torch.clamp(
+                            1.0 - t_rem_t / args.terminal_time, 0.0, 1.0)
+                    else:
+                        d_ball = 5.0 * priv_12[:, 6:8].norm(dim=-1)
+                        w_bc = 1.0 + (args.terminal_bc_mult - 1.0) * torch.clamp(
+                            1.0 - d_ball / args.terminal_dist, 0.0, 1.0)
                     if is_p1 and use_teacher.any():
                         ut_t = torch.as_tensor(use_teacher, device=device, dtype=torch.bool).unsqueeze(-1)
                         exec_action = torch.where(ut_t, prior.to(device), action)
@@ -979,7 +993,6 @@ def _train_v2(args, ev) -> None:
         diag_sl_err, diag_sr_err, diag_st_m = [], [], []
         all_kls = []
         stats = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        apply_photo = bool(args.photo_aug and is_p1)
         pg_weight = 0.0 if is_p1 else 1.0
         bc_mult = 1.0 if is_p1 else args.bc_p2_mult
         grad_accum = max(1, int(args.grad_accum))
@@ -1009,8 +1022,9 @@ def _train_v2(args, ev) -> None:
                     prev_n = torch.where(hp_chunk, prev_raw, cur_n)
                     near_seq = torch.cat([cur_n - 0.5, cur_n - prev_n], dim=2)
                     del cur_n, prev_raw, prev_n
-                    if apply_photo:
-                        near_seq = photo_augment_chunk(near_seq)
+                    # No update-time photometric augmentation: logp_old was computed on
+                    # clean rollout frames, so augmenting here would make the importance
+                    # ratio and KL reflect an image mismatch instead of policy drift.
 
                     aux_seq = None
                     if stereo_cam is not None:
@@ -1034,10 +1048,6 @@ def _train_v2(args, ev) -> None:
                         sl_seq = torch.cat([cur_sl - 0.5, cur_sl - prev_sl], dim=2)
                         sr_seq = torch.cat([cur_sr - 0.5, cur_sr - prev_sr], dim=2)
                         del cur_sl, cur_sr, prev_sl_raw, prev_sr_raw, prev_sl, prev_sr
-                        if apply_photo:
-                            aug_st = photo_augment_chunk(torch.cat([sl_seq, sr_seq], dim=0))
-                            sl_seq, sr_seq = aug_st[:chunk_len].clone(), aug_st[chunk_len:].clone()
-                            del aug_st
                         aux_seq = (sl_seq, sr_seq)
                         del sl_seq, sr_seq
                     elif far_cam is not None:
@@ -1066,8 +1076,6 @@ def _train_v2(args, ev) -> None:
                                     vm = torch.as_tensor(valid_p, device=device)[:, None, None, None]
                                     prev_f[k_t] = torch.where(vm, p_t, cur_f[k_t])
                         far_seq = torch.cat([cur_f - 0.5, cur_f - prev_f], dim=2)
-                        if apply_photo:
-                            far_seq = photo_augment_chunk(far_seq)
                         aux_seq = far_seq
 
                     priv_seq = privs[t0_c:t1_c][:, eg_t]
@@ -1208,6 +1216,7 @@ def _train_v2(args, ev) -> None:
         f_vn = float(np.mean(diag_far_neg)) if diag_far_neg else float("nan")
         b3d_m = float(np.median(diag_b3d)) if diag_b3d else float("nan")
         mean_kl = float(np.mean(all_kls)) if all_kls else 0.0
+        clamp_frac = float(np.mean(diag_clamp)) if diag_clamp else float('nan')
         sl_px = float(np.median(diag_sl_err)) if diag_sl_err else float("nan")
         sr_px = float(np.median(diag_sr_err)) if diag_sr_err else float("nan")
         st_m = float(np.median(diag_st_m)) if diag_st_m else float("nan")
@@ -1217,7 +1226,7 @@ def _train_v2(args, ev) -> None:
             "stu_caught": stu_caught, "stu_played": stu_played, "stu_rate": stu_rate,
             "seconds": round(dt, 1), "pg": stats[0], "vloss": stats[1],
             "entropy": stats[2], "bc": stats[3], "aux": stats[4], "b3d_m": b3d_m,
-            "kl": mean_kl,
+            "kl": mean_kl, "clamp_frac": clamp_frac,
             "near_px": n_px, "far_px": f_px, "far_vis_pos": f_vp, "far_vis_neg": f_vn,
         }
         if stereo_cam is not None:
@@ -1231,7 +1240,7 @@ def _train_v2(args, ev) -> None:
                   f"(all {caught}/{played}={rate:.1f}%)  rew {rewards.mean().item():+.4f}  "
                   f"pg {stats[0]:+.4f} kl {mean_kl:.4f} bc {stats[3]:.4f} aux {stats[4]:.2f} "
                   f"b3d {b3d_m:.2f}m  {px_str} vis(+{f_vp:.2f}/-{f_vn:.2f}) "
-                  f"ent {stats[2]:.2f}  {dt:.1f}s", flush=True)
+                  f"ent {stats[2]:.2f} clamp {clamp_frac:.3f}  {dt:.1f}s", flush=True)
         if (it + 1) % 10 == 0 or it == 0:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"model": policy.state_dict(), "meta": meta}, args.out)
@@ -1562,6 +1571,8 @@ def main() -> None:
                     help="v2 only: learning rate after Phase-1 -> Phase-2 transition")
     ap.add_argument("--terminal-bc-mult", type=float, default=1.0)
     ap.add_argument("--terminal-dist", type=float, default=1.0)
+    ap.add_argument("--terminal-time", type=float, default=1.5, metavar="SECONDS",
+                    help="v2: time-to-crossing window (s) for BC weighting; 0 uses --terminal-dist")
     ap.add_argument("--init", type=Path, default=None,
                     help="warm start a checkpoint (same arch)")
     ap.add_argument("--far", action="store_true",
@@ -1590,7 +1601,11 @@ def main() -> None:
                     help="max-pool the stored band (v2 defaults to 1 on 360x480)")
     ap.add_argument("--obs", choices=("pixels", "track"), default="pixels",
                     help="pixels = end-to-end camera; track = v1 ablation only")
-    ap.add_argument("--radius", type=float, default=0.5)
+    ap.add_argument("--radius", type=float, default=0.5,
+                    help="fixed serve aim radius [m]; ignored when --radius-range is given")
+    ap.add_argument("--radius-range", type=float, nargs=2, default=None,
+                    metavar=("LO", "HI"),
+                    help="randomise the serve aim radius per serve in [LO, HI]")
     ap.add_argument("--serve-speed", type=float, nargs=2, default=None,
                     metavar=("LO", "HI"))
     ap.add_argument("--seed", type=int, default=0)
@@ -1626,6 +1641,8 @@ def main() -> None:
             ap.error("--terminal-dist must be > 0")
         if args.bc_weight <= 0.0:
             print("[vrl] terminal-bc has no effect without --bc-weight > 0", flush=True)
+    if args.terminal_time < 0.0:
+        ap.error("--terminal-time must be >= 0")
     if args.scene_dr and args.scene_dr_every < 1:
         ap.error("--scene-dr-every must be >= 1")
     if args.stereo and args.far:

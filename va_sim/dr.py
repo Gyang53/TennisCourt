@@ -47,11 +47,12 @@ class DomainRand:
     """Randomised light/colour/camera/photo parameters shared by one VRL run."""
 
     def __init__(self, seed: int, enable: bool = True, strength: float = 1.0,
-                 camera: bool = True, geoms=None):
+                 camera: bool = True, geoms=None, *, photometric: bool = True):
         self.seed = int(seed)
         self.enable = bool(enable)
         self.strength = float(strength)
         self.camera = bool(camera)
+        self.photometric = bool(photometric)
         self.geoms = tuple(geoms or GEOMS)
         if self.seed < 0:
             raise ValueError(f"dr seed must be >= 0, got {seed}")
@@ -184,7 +185,7 @@ class DomainRand:
 
     def perturb(self, img: np.ndarray) -> np.ndarray:
         """Brightness/contrast/gamma/noise/blur jitter; shape and dtype kept."""
-        if not self.enable or self.strength == 0.0:
+        if not self.enable or not self.photometric or self.strength == 0.0:
             return img
         shape = img.shape
         x = img.reshape(-1, *shape[-3:]).astype(np.float32) / 255.0

@@ -186,13 +186,23 @@ def inject_bg_spec(spec) -> None:
         elif g.name == "ground":
             g.material = "ground_mat"
             g.rgba = [1.0, 1.0, 1.0, 1.0]
+        elif g.name == "opp_wall_low":
+            g.material = "wall_far_low_mat"
+            g.rgba = [1.0, 1.0, 1.0, 1.0]
+        elif g.name == "opp_wall_high":
+            g.material = "wall_far_high_mat"
+            g.rgba = [1.0, 1.0, 1.0, 1.0]
 
-    walls = [
-        ("dr_far_low", "wall_far_low_mat", [14.5, 0.0, -20.0], [0.10, SIDE_Y, 1.5]),
-        ("dr_far_high", "wall_far_high_mat", [14.5, 0.0, -20.0], [0.10, SIDE_Y, 1.5]),
+    present = {g.name for g in spec.worldbody.geoms}
+    walls = []
+    if "opp_wall_low" not in present:
+        walls.append(("dr_far_low", "wall_far_low_mat", [14.5, 0.0, -20.0], [0.10, SIDE_Y, 1.5]))
+    if "opp_wall_high" not in present:
+        walls.append(("dr_far_high", "wall_far_high_mat", [14.5, 0.0, -20.0], [0.10, SIDE_Y, 1.5]))
+    walls.extend([
         ("dr_side_py", "wall_side_mat", [0.0, SIDE_Y, -20.0], [WALL_HALF, 0.10, 2.0]),
         ("dr_side_ny", "wall_side_mat", [0.0, -SIDE_Y, -20.0], [WALL_HALF, 0.10, 2.0]),
-    ]
+    ])
     for i in range(N_CLUTTER):
         walls.append((f"dr_clutter_{i}", "clutter_mat", [8.0, 0.0, -20.0], [0.3, 0.3, 0.3]))
 
@@ -337,9 +347,15 @@ class DynamicBgDR:
             if m_id >= 0:
                 mids[mname] = m_id
         gids = {}
+        far_alias = {"dr_far_low": "opp_wall_low", "dr_far_high": "opp_wall_high"}
         for gname in ("dr_far_low", "dr_far_high", "dr_side_py", "dr_side_ny",
                       *(f"dr_clutter_{i}" for i in range(N_CLUTTER))):
-            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            gid = -1
+            alias = far_alias.get(gname)
+            if alias is not None:
+                gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, alias)
+            if gid < 0:
+                gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
             if gid >= 0:
                 gids[gname] = gid
         light0 = None

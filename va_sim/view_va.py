@@ -71,6 +71,12 @@ def main() -> None:
         choices=("warm_wall", "checker_wall", "stripe_bright"),
         default=None,
     )
+    ap.add_argument(
+        "--scene-file",
+        type=Path,
+        default=None,
+        help="evaluate on an explicit scene XML (overrides --scene-eval/--scene-ood)",
+    )
     args = ap.parse_args()
 
     import mujoco
@@ -89,7 +95,9 @@ def main() -> None:
         pool = int(meta.get("far_prepool", 4))
 
     scene_file = None
-    if args.scene_ood is not None:
+    if args.scene_file is not None:
+        scene_file = args.scene_file
+    elif args.scene_ood is not None:
         from dr_scene import ood_variant
 
         scene_file = ood_variant(args.scene_ood)["path"]

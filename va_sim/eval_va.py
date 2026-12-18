@@ -140,7 +140,12 @@ def build_cfg(cfg_seed: int, radius: float | None = None, speed=None,
     params = cfg.env.events.reset_catch.params
     params.speed_range = list(speed if speed is not None else SERVE["speed_range"])
     if radius is not None:
-        params.radius = float(radius)
+        # scalar = one fixed spread; (lo, hi) pair = per-serve randomisation in
+        # reset_catch_wheel (sample_serves accepts both).
+        if isinstance(radius, (tuple, list)):
+            params.radius = [float(radius[0]), float(radius[1])]
+        else:
+            params.radius = float(radius)
     params.aim = list(SERVE["aim"])
     act_cfg = cfg.env.actions.wheel_drive
     act_cfg.vmax = list(ENVELOPE["vmax"])
@@ -620,10 +625,12 @@ class TeacherSource(ActionSource):
         import catch_tasks.manager_terms as met
 
         ball, vel = met._ball(env)
+        rpos, _quat, _lin = met._robot(env)
+        origin = rpos[:, :2].detach().cpu().numpy().astype(np.float64)
         pred, ok = self.ot.predict_targets(
             ball.detach().cpu().numpy().astype(np.float64),
             vel.detach().cpu().numpy().astype(np.float64),
-            self.age, self.flight, band=self.band)
+            self.age, self.flight, band=self.band, origin=origin)
         update = ok & active
         self.goal[update] = np.clip(pred[update, :2], -self.safe, self.safe)
         self.goal_t[update] = pred[update, 2]
@@ -640,6 +647,8 @@ class TeacherSource(ActionSource):
     def after_step(self, ended) -> None:
         self.age += self.ot.DT
         self.age[ended] = 0.0
+        self.goal_valid[ended] = False
+        self.goal_t[ended] = np.inf
 
 
 class VASource(ActionSource):

@@ -211,19 +211,35 @@ def sample_serves(
     aim: tuple[float, float] = (-4.9, 0.0),
     radius: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Legal serves whose first bounce lands within ``radius`` of ``aim``."""
+    """Legal serves whose first bounce lands within ``radius`` of ``aim``.
+
+    ``radius`` may be a scalar (fixed spread) or a ``(lo, hi)`` pair sampled
+    per serve, so a training run sees the full range of landing spreads
+    instead of one fixed tier.
+    """
     spawn = torch.zeros((n, 3), dtype=torch.float32, device=device)
     vel = torch.zeros((n, 3), dtype=torch.float32, device=device)
     todo = torch.arange(n, device=device)
     gravity, ball_r, net_top = 9.81, 0.0335, 1.07
+    radius_range = (
+        None if isinstance(radius, (int, float)) else (float(radius[0]), float(radius[1]))
+    )
     for _ in range(60):
         if todo.numel() == 0:
             break
         m = int(todo.numel())
+        if radius_range is None:
+            dx_frac = rng.uniform(-1.0, 1.0, (m,))
+            dy_frac = rng.uniform(-1.0, 1.0, (m,))
+            spread = float(radius)
+        else:
+            spread = rng.uniform(radius_range[0], radius_range[1], (m,))
+            dx_frac = rng.uniform(-1.0, 1.0, (m,))
+            dy_frac = rng.uniform(-1.0, 1.0, (m,))
         bx = torch.clamp(
-            aim[0] + rng.uniform(-radius, radius, (m,)), -6.2, -1.2
+            aim[0] + dx_frac * spread, -6.2, -1.2
         )
-        by = torch.clamp(aim[1] + rng.uniform(-radius, radius, (m,)), -3.6, 3.6)
+        by = torch.clamp(aim[1] + dy_frac * spread, -3.6, 3.6)
         side = torch.where(by >= 0.0, -1.0, 1.0)
         spawn_c = torch.stack(
             [
@@ -430,6 +446,7 @@ class CatchReward(ManagerTermBase):
         hold_penalty: float = 0.0,
         hold_dist: float = 0.5,
         goal_pull: float = 0.0,
+        miss_penalty: float = 0.0,
     ) -> torch.Tensor:
         state = catch_state(env)
         robot_pos, robot_quat, robot_vel = _robot(env)
@@ -487,6 +504,7 @@ class CatchReward(ManagerTermBase):
         # ---------------- phase switch: ball episode over -> go home ----------------
         time_switch = p0 & (state.age.to(torch.float32) * dt >= catch_phase_seconds)
         switch = caught_now | out_now | time_switch
+        reward = reward - p0.float() * miss_penalty * (p0 & switch & ~state.caught).float()
         state.phase = torch.where(p0 & switch, torch.ones_like(state.phase), state.phase)
 
         # ---------------- return phase ----------------
